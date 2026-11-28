@@ -35,6 +35,8 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 
 **Monitor:** pings the router, an internet host and your DNS server every 1–30 s in the background, with a live latency graph and per-target avg/p95/jitter/loss. Every drop is logged as an incident and classified: router unreachable (local/Wi-Fi), internet outage (ISP side) or DNS failure. You can export everything as CSV, which is useful evidence for the ISP. Routers that ignore ping are probed over TCP instead.
 
+**Support bundle** (top-right button): runs any checks that haven't run yet, then saves a single self-contained HTML report with network diagnostics, device health and security, the monitor graph and incidents, and the last nmap scan. Attach it to a ticket or send it to whoever is fixing the machine. It contains local IPs and system details, so share it only with people you trust.
+
 **Tools:** ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
 
 **Nmap:** form-based nmap with 11 presets (ping sweep, quick, full, intense, UDP, vuln scripts, SMB, web enumeration…), a live command preview, a progress bar, a parsed results view (hosts, ports, versions, OS guess, NSE script output, risk notes on dangerous open ports), raw output, a readable HTML report, XML download, and session history.
