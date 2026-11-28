@@ -50,6 +50,10 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 
 **Support bundle** (top-right button): runs any checks that haven't run yet, then saves a single self-contained HTML report with network diagnostics, device health and security, the monitor graph and incidents, and the last nmap scan. Attach it to a ticket or send it to whoever is fixing the machine. It contains local IPs and system details, so share it only with people you trust.
 
+**Intel:** threat-intel lookups for IPs, domains, URLs and file hashes (defanged input is OK, up to 25 at a time) against VirusTotal, AbuseIPDB, ThreatFox, URLhaus, MalwareBazaar, Spamhaus DBL and DNS blocklists. Free API keys are stored locally in the data folder.
+
+**CVE lookup:** after an nmap scan with `-sV`, one click looks up known CVEs for each detected service version in the NVD, with CVSS scores and flags for CVEs actively exploited in the wild (CISA KEV). Results are cached for 7 days and included in the HTML report.
+
 **Tools:** event log browser (top recurring errors grouped, with explanations of what common event IDs mean), ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
 
 **Nmap:** form-based nmap with 11 presets (ping sweep, quick, full, intense, UDP, vuln scripts, SMB, web enumeration…), a live command preview, a progress bar, a parsed results view (hosts, ports, versions, OS guess, NSE script output, risk notes on dangerous open ports), raw output, a readable HTML report, XML download, and session history.

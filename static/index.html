@@ -20,6 +20,7 @@
     <button class="tab-btn" data-tab="lan">Wi-Fi &amp; LAN</button>
     <button class="tab-btn" data-tab="device">Device</button>
     <button class="tab-btn" data-tab="monitor">Monitor</button>
+    <button class="tab-btn" data-tab="intel">Intel</button>
     <button class="tab-btn" data-tab="tools">Tools</button>
     <button class="tab-btn" data-tab="nmap">Nmap</button>
   </nav>
@@ -142,6 +143,29 @@
     </div>
     <div class="group-head"><h3>Incidents</h3><span id="mon-inc-sum"></span></div>
     <div id="mon-incidents" class="panel"><div class="empty" style="border:0">No incidents yet.</div></div>
+  </section>
+
+  <!-- ============================ INTEL ============================ -->
+  <section id="tab-intel" class="tab">
+    <div class="hero">
+      <div><h1>Threat intel</h1>
+        <p class="muted">Check IPs, domains, URLs and file hashes against VirusTotal, AbuseIPDB, abuse.ch (ThreatFox, URLhaus, MalwareBazaar) and DNS blocklists. Defanged input like <code>hxxps://evil[.]com</code> is fine. Up to 25 at a time.</p></div>
+    </div>
+    <div class="panel ioc-box">
+      <textarea id="ioc-in" rows="5" spellcheck="false" placeholder="One per line, e.g.&#10;45.95.147.236&#10;hxxp://malicious[.]example/payload.exe&#10;44d88612fea8a8f36de82e1278abb02f"></textarea>
+      <div class="actions"><span class="muted small" id="ioc-keys"></span><span class="spacer"></span><button id="ioc-stop" class="btn" disabled>Stop</button><button id="ioc-run" class="btn primary">Check</button></div>
+    </div>
+    <div id="ioc-out" class="ioc-out"></div>
+    <details class="panel settings" id="settings">
+      <summary><b>API keys</b> <span class="muted small">All free. Stored only on this computer, in the NetDoctor data folder.</span></summary>
+      <div class="key-grid">
+        <label class="field"><span>VirusTotal <a href="https://www.virustotal.com/gui/join-us" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-virustotal" autocomplete="off"></label>
+        <label class="field"><span>AbuseIPDB <a href="https://www.abuseipdb.com/register" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-abuseipdb" autocomplete="off"></label>
+        <label class="field"><span>abuse.ch Auth-Key <a href="https://auth.abuse.ch/" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-abusech" autocomplete="off"></label>
+        <label class="field"><span>NVD (faster CVE lookups) <a href="https://nvd.nist.gov/developers/request-an-api-key" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-nvd" autocomplete="off"></label>
+      </div>
+      <div class="actions"><span class="muted small" id="key-dir"></span><span class="spacer"></span><button id="key-save" class="btn primary">Save keys</button></div>
+    </details>
   </section>
 
   <!-- ============================ TOOLS ============================ -->

@@ -4032,6 +4032,364 @@ def lan_update(netid, key, label=None, forget=False):
     return lan_view(netid, inv)
 
 
+# --------------------------------------------------------------------------- threat intel: IOC checker + CVE lookup
+
+API_KEYS = {"virustotal": "VirusTotal", "abuseipdb": "AbuseIPDB", "abusech": "abuse.ch (ThreatFox, URLhaus, MalwareBazaar)", "nvd": "NVD (CVE lookups, optional)"}
+
+
+class RateLimit:
+    def __init__(self, n, per):
+        self.n, self.per, self.calls, self.lock = n, per, [], threading.Lock()
+
+    def wait(self, max_wait=70):
+        t_end = time.time() + max_wait
+        while True:
+            with self.lock:
+                now = time.time()
+                self.calls = [t for t in self.calls if now - t < self.per]
+                if len(self.calls) < self.n:
+                    self.calls.append(now)
+                    return True
+                delay = self.per - (now - self.calls[0]) + 0.1
+            if time.time() + delay > t_end:
+                return False
+            time.sleep(delay)
+
+
+VT_RATE = RateLimit(4, 60)        # VirusTotal free tier: 4 requests/minute
+NVD_RATE = RateLimit(5, 30)       # NVD without key: 5 requests / 30 s
+NVD_RATE_KEY = RateLimit(45, 30)
+
+
+def refang(s):
+    s = s.strip().strip("<>\"'`,;")
+    s = re.sub(r"^hxxp", "http", s, flags=re.I)
+    s = re.sub(r"^fxp", "ftp", s, flags=re.I)
+    for a, b in (("[.]", "."), ("(.)", "."), ("{.}", "."), ("[dot]", "."), ("(dot)", "."), ("[:]", ":"), ("[://]", "://"), ("[/]", "/"), ("[@]", "@")):
+        s = s.replace(a, b)
+    return s
+
+
+def ioc_type(v):
+    try:
+        ipaddress.ip_address(v)
+        return "ip"
+    except ValueError:
+        pass
+    for n_, t in ((32, "md5"), (40, "sha1"), (64, "sha256")):
+        if re.fullmatch(r"[a-fA-F0-9]{%d}" % n_, v):
+            return t
+    if re.match(r"^[a-z][a-z0-9+.-]*://\S+$", v, re.I):
+        return "url"
+    if re.fullmatch(r"(?=.{4,253}$)([a-z0-9_-]{1,63}\.)+[a-z]{2,63}\.?", v, re.I):
+        return "domain"
+    return None
+
+
+def _src(name, status, summary, link=None, details=None):
+    return {"source": name, "status": status, "summary": summary, "link": link, "details": details or []}
+
+
+def vt_url_id(u):
+    return base64.urlsafe_b64encode(u.encode()).decode().strip("=")
+
+
+def src_virustotal(v, t):
+    gui = {"ip": "ip-address/" + v, "domain": "domain/" + v, "url": "url/" + vt_url_id(v)}.get(t, "file/" + v.lower())
+    link = "https://www.virustotal.com/gui/" + gui
+    key = cfg_get("virustotal")
+    if not key:
+        return _src("VirusTotal", "skipped", "Add a free API key in Settings to check 70+ antivirus engines.", link)
+    path = {"ip": "ip_addresses/" + v, "domain": "domains/" + v, "url": "urls/" + vt_url_id(v)}.get(t, "files/" + v)
+    if not VT_RATE.wait():
+        return _src("VirusTotal", "error", "Rate limit (free key: 4 lookups/minute). Try again in a minute.", link)
+    st, j = jreq("https://www.virustotal.com/api/v3/" + path, headers={"x-apikey": key}, timeout=20)
+    if st == 404:
+        return _src("VirusTotal", "unknown", "Not in VirusTotal's database.", link)
+    if st in (401, 403):
+        return _src("VirusTotal", "error", "API key rejected.", link)
+    if st == 429:
+        return _src("VirusTotal", "error", "Rate limit or daily quota reached.", link)
+    if st != 200 or not isinstance(j, dict):
+        return _src("VirusTotal", "error", "HTTP %s" % st, link)
+    a = (j.get("data") or {}).get("attributes") or {}
+    s = a.get("last_analysis_stats") or {}
+    mal, sus = s.get("malicious", 0), s.get("suspicious", 0)
+    total = sum(v_ for v_ in s.values() if isinstance(v_, int))
+    det = []
+    lbl = (a.get("popular_threat_classification") or {}).get("suggested_threat_label")
+    if lbl:
+        det.append("Threat label: %s" % lbl)
+    if a.get("meaningful_name"):
+        det.append("File name: %s (%s)" % (a["meaningful_name"], a.get("type_description") or "?"))
+    if t == "ip":
+        det.append("Owner: %s (AS%s), country %s" % (a.get("as_owner"), a.get("asn"), a.get("country")))
+    if t == "domain":
+        if a.get("creation_date"):
+            age = (time.time() - a["creation_date"]) / 86400
+            det.append("Registered %d days ago%s (registrar %s)" % (age, ", VERY NEW" if age < 30 else "", a.get("registrar")))
+        cats = sorted(set((a.get("categories") or {}).values()))
+        if cats:
+            det.append("Categories: " + ", ".join(cats[:5]))
+    if a.get("tags"):
+        det.append("Tags: " + ", ".join(a["tags"][:8]))
+    if "reputation" in a:
+        det.append("Community reputation: %s" % a["reputation"])
+    status = "malicious" if mal >= 3 else "suspicious" if (mal or sus) else "clean"
+    return _src("VirusTotal", status, "%d/%d engines flag it as malicious%s." % (mal, total, ", %d suspicious" % sus if sus else ""), link, det)
+
+
+def src_abuseipdb(v, t):
+    link = "https://www.abuseipdb.com/check/" + v
+    if not cfg_get("abuseipdb"):
+        return _src("AbuseIPDB", "skipped", "Add a free API key in Settings for abuse reports.", link)
+    d = abuseipdb_check(v)
+    if not d or d.get("error"):
+        return _src("AbuseIPDB", "error", (d or {}).get("error", "no data"), link)
+    sc, rep = d.get("abuseConfidenceScore", 0), d.get("totalReports", 0)
+    status = "malicious" if sc >= 75 else "suspicious" if sc >= 25 else "info" if rep else "clean"
+    det = ["ISP %s (%s), %s, country %s" % (d.get("isp"), d.get("domain"), d.get("usageType"), d.get("countryCode"))]
+    if d.get("isTor"):
+        det.append("Tor exit node")
+    if d.get("lastReportedAt"):
+        det.append("Last reported %s" % d["lastReportedAt"][:10])
+    return _src("AbuseIPDB", status, "Abuse confidence %s%%, %s report(s) from %s user(s) in 90 days." % (sc, rep, d.get("numDistinctUsers", 0)), link, det)
+
+
+def _abusech(url, form=None, data=None):
+    st, j = jreq(url, method="POST", headers={"Auth-Key": cfg_get("abusech")}, form=form, data=data, timeout=20)
+    if st in (401, 403):
+        raise ValueError("abuse.ch Auth-Key rejected")
+    if not isinstance(j, dict):
+        raise ValueError("HTTP %s" % st)
+    return j
+
+
+def src_threatfox(v, t):
+    link = "https://threatfox.abuse.ch/browse.php?search=ioc%3A" + urllib.parse.quote(v)
+    if not cfg_get("abusech"):
+        return _src("ThreatFox", "skipped", "Add a free abuse.ch Auth-Key in Settings.", link)
+    try:
+        q = {"query": "search_hash", "hash": v} if t in ("md5", "sha1", "sha256") else {"query": "search_ioc", "search_term": v, "exact_match": True}
+        j = _abusech("https://threatfox-api.abuse.ch/api/v1/", data=q)
+    except Exception as e:
+        return _src("ThreatFox", "error", str(e), link)
+    rows = j.get("data") if j.get("query_status") == "ok" and isinstance(j.get("data"), list) else []
+    if not rows:
+        return _src("ThreatFox", "clean", "Not listed as an indicator of compromise.", link)
+    mw = sorted({r.get("malware_printable") or "?" for r in rows})
+    det = ["%s: %s, %s (confidence %s%%, first seen %s)" % (r.get("ioc"), r.get("malware_printable"), r.get("threat_type_desc"), r.get("confidence_level"), (r.get("first_seen") or "")[:10]) for r in rows[:5]]
+    return _src("ThreatFox", "malicious", "Listed as IOC for: %s." % ", ".join(mw[:4]), link, det)
+
+
+def src_urlhaus(v, t):
+    link = "https://urlhaus.abuse.ch/browse.php?search=" + urllib.parse.quote(v)
+    if not cfg_get("abusech"):
+        return _src("URLhaus", "skipped", "Add a free abuse.ch Auth-Key in Settings.", link)
+    try:
+        if t == "url":
+            j = _abusech("https://urlhaus-api.abuse.ch/v1/url/", form={"url": v})
+        elif t in ("md5", "sha256"):
+            j = _abusech("https://urlhaus-api.abuse.ch/v1/payload/", form={("md5_hash" if t == "md5" else "sha256_hash"): v})
+        else:
+            j = _abusech("https://urlhaus-api.abuse.ch/v1/host/", form={"host": v})
+    except Exception as e:
+        return _src("URLhaus", "error", str(e), link)
+    if j.get("query_status") != "ok":
+        return _src("URLhaus", "clean", "Not known for distributing malware.", link)
+    if t == "url":
+        online = j.get("url_status") == "online"
+        return _src("URLhaus", "malicious" if online else "suspicious", "Malware URL (%s), status %s%s." % (
+            j.get("threat"), j.get("url_status"), ", tags: " + ", ".join(j.get("tags") or []) if j.get("tags") else ""), link)
+    if t in ("md5", "sha256"):
+        return _src("URLhaus", "malicious", "Known malware payload: %s, %s, seen on %s URL(s)." % (j.get("file_type"), j.get("signature") or "unknown family", j.get("url_count")), link)
+    urls = j.get("urls") or []
+    online = [u for u in urls if u.get("url_status") == "online"]
+    det = ["%s [%s] %s" % (u.get("url"), u.get("url_status"), u.get("threat")) for u in urls[:5]]
+    return _src("URLhaus", "malicious" if online else "suspicious", "Hosted %s malware URL(s), %d still online." % (j.get("url_count") or len(urls), len(online)), link, det)
+
+
+def src_bazaar(v, t):
+    link = "https://bazaar.abuse.ch/browse.php?search=" + urllib.parse.quote(("sha256:" if t == "sha256" else t + ":") + v)
+    if not cfg_get("abusech"):
+        return _src("MalwareBazaar", "skipped", "Add a free abuse.ch Auth-Key in Settings.", link)
+    try:
+        j = _abusech("https://mb-api.abuse.ch/api/v1/", form={"query": "get_info", "hash": v})
+    except Exception as e:
+        return _src("MalwareBazaar", "error", str(e), link)
+    if j.get("query_status") != "ok" or not j.get("data"):
+        return _src("MalwareBazaar", "unknown", "Sample not in MalwareBazaar.", link)
+    d = j["data"][0]
+    link = "https://bazaar.abuse.ch/sample/%s/" % d.get("sha256_hash")
+    return _src("MalwareBazaar", "malicious", "Known malware: %s (%s, %s), first seen %s." % (
+        d.get("signature") or "unknown family", d.get("file_name"), d.get("file_type"), (d.get("first_seen") or "")[:10]), link,
+        ["Tags: " + ", ".join(d.get("tags") or [])] if d.get("tags") else [])
+
+
+def src_dnsbl(v, t):
+    if ":" in v:
+        return _src("DNS blocklists", "skipped", "IPv4 only.")
+    if not ipaddress.ip_address(v).is_global:
+        return _src("DNS blocklists", "info", "Private/reserved address, not routable on the internet.")
+    hits, notes = [], []
+    for (zone, label), codes in zip(DNSBLS, par(*[(lambda z=z: dnsbl_lookup(v, z[0])) for z in DNSBLS])):
+        if not codes:
+            continue
+        if zone == "zen.spamhaus.org":
+            for c in codes:
+                k, msg = spamhaus_meaning(c)
+                (hits if k == "bad" else notes).append("Spamhaus: " + msg)
+        else:
+            hits.append(label)
+    try:
+        if v in feodo_set():
+            hits.append("Feodo Tracker: botnet C2 server")
+    except Exception:
+        pass
+    if hits:
+        bad = any(re.search(r"XBL|DroneBL|Feodo|SBL", h) for h in hits)
+        return _src("DNS blocklists", "malicious" if bad else "suspicious", "Listed: " + "; ".join(hits), "https://check.spamhaus.org/", notes)
+    return _src("DNS blocklists", "clean", "Not on Spamhaus, SpamCop, DroneBL, PSBL, UCEPROTECT or Feodo." + (" " + "; ".join(notes) if notes else ""), "https://check.spamhaus.org/")
+
+
+DBL_CODES = {2: "spam domain", 4: "phishing domain", 5: "malware domain", 6: "botnet C&C domain", 102: "abused legit spam", 103: "abused legit redirector",
+             104: "abused legit phish", 105: "abused legit malware", 106: "abused legit botnet C&C"}
+
+
+def src_domaininfo(v, t):
+    host = urlparse(v).hostname if t == "url" else v
+    if not host or ioc_type(host) != "domain":
+        return _src("Spamhaus DBL", "skipped", "Not a domain.")
+    ips, err, ms = resolve(host + ".dbl.spamhaus.org", 4)
+    codes = [i for i in ips or [] if i.startswith("127.")]
+    res_ips, _, _ = resolve(host, 4)
+    det = ["Resolves to: " + (", ".join(res_ips[:6]) if res_ips else "nothing (NXDOMAIN or blocked)")]
+    if any(c.startswith("127.255.255.") for c in codes):
+        return _src("Spamhaus DBL", "unknown", "Spamhaus refused the query (it blocks public DNS resolvers like 1.1.1.1/8.8.8.8).", None, det)
+    listed = [DBL_CODES.get(int(c.split(".")[-1]), c) for c in codes if c.startswith("127.0.1.")]
+    if listed:
+        return _src("Spamhaus DBL", "malicious", "Listed on Spamhaus DBL: %s." % ", ".join(listed), "https://check.spamhaus.org/", det)
+    return _src("Spamhaus DBL", "clean", "Not on the Spamhaus domain blocklist.", None, det)
+
+
+IOC_SOURCES = {
+    "ip": [src_virustotal, src_abuseipdb, src_threatfox, src_urlhaus, src_dnsbl],
+    "domain": [src_virustotal, src_threatfox, src_urlhaus, src_domaininfo],
+    "url": [src_virustotal, src_urlhaus, src_threatfox, src_domaininfo],
+    "md5": [src_virustotal, src_bazaar, src_threatfox, src_urlhaus],
+    "sha1": [src_virustotal, src_bazaar, src_threatfox],
+    "sha256": [src_virustotal, src_bazaar, src_threatfox, src_urlhaus],
+}
+
+
+def ioc_events(text, job):
+    raw = [x for x in re.split(r"[\s,;]+", text or "") if x.strip()]
+    vals = list(dict.fromkeys(refang(x) for x in raw if refang(x)))[:25]
+    if not vals:
+        raise ValueError("Paste one or more IPs, domains, URLs or file hashes.")
+    yield {"type": "start", "job": job, "cmd": "IOC lookup (%d)" % len(vals)}
+    from concurrent.futures import as_completed
+    for v in vals:
+        if job in STOPPED:
+            break
+        t = ioc_type(v)
+        if t == "domain":
+            v = v.rstrip(".").lower()
+        yield {"type": "ioc", "value": v, "kind": t}
+        if not t:
+            yield {"type": "source", "value": v, **_src("Input", "error", "Not recognised as an IP, domain, URL or MD5/SHA1/SHA256 hash.")}
+            continue
+        with ThreadPoolExecutor(max_workers=6) as ex:
+            futs = [ex.submit(fn, v, t) for fn in IOC_SOURCES[t]]
+            for f in as_completed(futs):
+                try:
+                    r = f.result()
+                except Exception as e:
+                    r = _src("Lookup", "error", str(e))
+                yield {"type": "source", "value": v, **r}
+    yield {"type": "end", "code": 0}
+
+
+def cpe23(c):
+    if not c:
+        return None
+    if c.startswith("cpe:2.3:"):
+        parts = c.split(":")[2:]
+    elif c.startswith("cpe:/"):
+        parts = c[5:].split(":")
+    else:
+        return None
+    if len(parts) < 4 or not parts[3] or parts[3] in ("*", "-"):
+        return None
+    return "cpe:2.3:%s" % ":".join(p.lower() for p in parts[:4])
+
+
+def _cve_parse(j):
+    out = []
+    for item in (j.get("vulnerabilities") or []) if isinstance(j, dict) else []:
+        c = item.get("cve") or {}
+        m = c.get("metrics") or {}
+        score = sev = None
+        for k in ("cvssMetricV40", "cvssMetricV31", "cvssMetricV30", "cvssMetricV2"):
+            if m.get(k):
+                cd = m[k][0].get("cvssData") or {}
+                score, sev = cd.get("baseScore"), cd.get("baseSeverity") or m[k][0].get("baseSeverity")
+                break
+        desc = next((d.get("value") for d in c.get("descriptions") or [] if d.get("lang") == "en"), "")
+        out.append({"id": c.get("id"), "score": score, "sev": sev, "kev": bool(c.get("cisaExploitAdd")),
+                    "published": (c.get("published") or "")[:10], "desc": desc[:300]})
+    out.sort(key=lambda x: (x["kev"], x["score"] or 0), reverse=True)
+    return out
+
+
+def nvd_query(cpe):
+    cache = jload("cve-cache.json", {}) or {}
+    hit = cache.get(cpe)
+    if hit and time.time() - hit.get("ts", 0) < 7 * 86400:
+        return hit["res"]
+    key = cfg_get("nvd")
+    hdr = {"apiKey": key} if key else {}
+    rl = NVD_RATE_KEY if key else NVD_RATE
+    full = cpe + ":*" * 7
+    res = None
+    for params in ({"cpeName": full, "resultsPerPage": 500}, {"virtualMatchString": cpe, "resultsPerPage": 500}):
+        if not rl.wait(120):
+            raise ValueError("NVD rate limit; try again shortly (an NVD API key raises the limit).")
+        st, j = jreq("https://services.nvd.nist.gov/rest/json/cves/2.0?" + urllib.parse.urlencode(params), headers=hdr, timeout=40)
+        if st == 200 and isinstance(j, dict) and j.get("totalResults"):
+            cves = _cve_parse(j)
+            res = {"cpe": cpe, "total": j.get("totalResults", len(cves)), "cves": cves[:40], "max": max([c["score"] or 0 for c in cves], default=0),
+                   "kev": sum(c["kev"] for c in cves)}
+            break
+        if st == 403 or st == 429:
+            raise ValueError("NVD refused the request (rate limit). Try again in 30 s or add an NVD API key.")
+    if res is None:
+        res = {"cpe": cpe, "total": 0, "cves": [], "max": 0, "kev": 0}
+    cache[cpe] = {"ts": time.time(), "res": res}
+    jsave("cve-cache.json", cache)
+    return res
+
+
+def cve_events(cpes, job):
+    cl = list(dict.fromkeys(c for c in (cpe23(x) for x in cpes or []) if c))[:30]
+    if not cl:
+        raise ValueError("No service versions to look up. Run nmap with service detection (-sV).")
+    yield {"type": "start", "job": job, "cmd": "CVE lookup for %d service version(s)" % len(cl)}
+    for i, c in enumerate(cl, 1):
+        if job in STOPPED:
+            break
+        yield {"type": "progress", "i": i, "n": len(cl), "cpe": c}
+        try:
+            yield {"type": "cve", **nvd_query(c)}
+        except Exception as e:
+            yield {"type": "cve", "cpe": c, "error": str(e), "total": None, "cves": []}
+    yield {"type": "end", "code": 0}
+
+
+def settings_view():
+    return {"keys": {k: bool(cfg_get(k)) for k in API_KEYS}, "names": API_KEYS, "data_dir": data_dir()}
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -4323,6 +4681,7 @@ def parse_nmap_xml(text):
                 "service": (svc.get("name") if svc is not None else "") or "",
                 "tunnel": svc.get("tunnel") if svc is not None else None,
                 "version": ver,
+                "cpe": [c.text for c in svc.findall("cpe") if c.text] if svc is not None else [],
                 "scripts": [{"id": sc.get("id"), "output": sc.get("output")} for sc in p.findall("script")],
             })
         extraports = [{"state": e.get("state"), "count": int(e.get("count", 0))} for e in h.findall("ports/extraports")]
@@ -4486,6 +4845,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             return self._json(MONITOR.data(since))
+        if path == "/api/settings":
+            return self._json(settings_view())
         if path == "/api/lan/inventory":
             return self._json(lan_view())
         if path == "/api/speed/history":
@@ -4544,6 +4905,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/monitor/stop":
                 MONITOR.stop()
                 return self._json({"ok": True})
+            if path == "/api/settings":
+                for k, v in (body.get("keys") or {}).items():
+                    if k in API_KEYS and isinstance(v, str) and len(v) < 300:
+                        cfg_set(k, v.strip())
+                return self._json(settings_view())
+            if path == "/api/ioc":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(ioc_events(str(body.get("text") or ""), job))
+            if path == "/api/cve":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(cve_events(body.get("cpes") or [], job))
             if path == "/api/wifi/scan":
                 return self._json(wifi_scan())
             if path == "/api/lan/scan":
