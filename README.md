@@ -64,6 +64,13 @@ The sidebar groups everything by what you're trying to do:
 
 **Support bundle** (top-right button): runs any checks that haven't run yet, then saves a single self-contained HTML report with network diagnostics, device health and security, the monitor graph and incidents, and the last nmap scan. Attach it to a ticket or send it to whoever is fixing the machine. It contains local IPs and system details, so share it only with people you trust.
 
+**Connections:** what is this PC talking to? Lists every program's internet connections with the remote host, owner/ASN and country (via Team Cymru's free IP-to-ASN service), checked against Spamhaus, DroneBL and Feodo Tracker, plus ThreatFox and AbuseIPDB with keys. Flags programs running from temp/user-writable folders and known backdoor, IRC, Tor and mining-pool ports. **Watch** mode (1–10 min) catches short-lived connections and detects **beaconing**: a program reconnecting to the same host on a regular timer, the way malware check-ins do.
+
+**Security** also checks:
+- **Security events (7 days):** password guessing (failed logins grouped by source, flagged when it comes from the internet), RDP/SSH logins from internet addresses, new user accounts, accounts added to admin groups, **cleared event logs**, and new services installed from suspicious paths. Windows Security log (admin) or Linux sshd/auth logs.
+- **Tampering:** Defender exclusions (risky paths like Temp or a whole drive), hosts-file hijacks of security/update sites, known-malicious root certificates (Superfish etc.) and HTTPS-inspection roots, proxy auto-config scripts, and browser extensions that can read every site (Chrome/Edge/Brave/Firefox).
+- **Internet exposure:** what the internet sees on your public IP via Shodan InternetDB (free, no key): open ports, known CVEs, threat tags.
+
 **Intel:** threat-intel lookups for IPs, domains, URLs and file hashes (defanged input is OK, up to 25 at a time) against VirusTotal, AbuseIPDB, ThreatFox, URLhaus, MalwareBazaar, Spamhaus DBL and DNS blocklists. Free API keys are stored locally in the data folder.
 
 **CVE lookup:** after an nmap scan with `-sV`, one click looks up known CVEs for each detected service version in the NVD, with CVSS scores and flags for CVEs actively exploited in the wild (CISA KEV). Results are cached for 7 days and included in the HTML report.

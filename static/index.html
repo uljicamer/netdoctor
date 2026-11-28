@@ -34,6 +34,7 @@
     <div class="side-group">Investigate</div>
     <button class="tab-btn" data-tab="wifi"><span class="ic">≋</span>Wi-Fi analyzer<span class="nb" id="nb-wifi"></span></button>
     <button class="tab-btn" data-tab="lan"><span class="ic">⊞</span>LAN devices<span class="nb" id="nb-lan"></span></button>
+    <button class="tab-btn" data-tab="conns"><span class="ic">⇄</span>Connections<span class="nb" id="nb-conns"></span></button>
     <button class="tab-btn" data-tab="nmap"><span class="ic">⌖</span>Nmap scanner<span class="nb" id="nb-nmap"></span></button>
     <button class="tab-btn" data-tab="intel"><span class="ic">☣</span>Threat intel<span class="nb" id="nb-intel"></span></button>
     <button class="tab-btn" data-tab="tools"><span class="ic">⚒</span>Diagnostic tools<span class="nb" id="nb-tools"></span></button>
@@ -178,6 +179,25 @@
     <div class="progress hidden" id="lan-progress"><div class="bar" id="lan-bar"></div><span id="lan-pct"></span></div>
     <div id="lan-msg" class="notes"></div>
     <div id="lan-table" class="panel"><div class="empty" style="border:0">Click <b>Scan network</b> to find devices.</div></div>
+  </section>
+
+  <!-- ============================ INVESTIGATE: CONNECTIONS ============================ -->
+  <section id="tab-conns" class="tab">
+    <div class="hero">
+      <div><h1>Connections</h1><p class="muted">What is this PC talking to? Every program's internet connections with who owns the other end, the country, and a reputation check against threat feeds. Use <b>Watch</b> to also catch short-lived connections and programs that "phone home" on a fixed timer, the way malware check-ins do.</p></div>
+      <div class="hero-actions">
+        <label class="field inline"><span>Mode</span><select id="cn-watch"><option value="0">Snapshot</option><option value="60">Watch 1 min</option><option value="180" selected>Watch 3 min</option><option value="600">Watch 10 min</option></select></label>
+        <button id="cn-stop" class="btn" disabled>Stop</button><button id="cn-run" class="btn primary">Start</button>
+      </div>
+    </div>
+    <div class="cn-bar"><span id="cn-sum"></span><span class="spacer" style="flex:1"></span>
+      <label class="small"><input type="checkbox" id="cn-flagged"> Flagged only</label>
+      <label class="small"><input type="checkbox" id="cn-local"> Show local network</label>
+      <input id="cn-filter" class="cn-filter" placeholder="Filter: program, IP, owner, country…" spellcheck="false"></div>
+    <div class="progress hidden" id="cn-progress"><div class="bar" id="cn-bar"></div><span id="cn-pct"></span></div>
+    <div id="cn-msg" class="notes"></div>
+    <div id="cn-table" class="panel"><div class="empty" style="border:0">Click <b>Start</b> to see which programs are connected to what.</div></div>
+    <p class="muted small" style="margin-top:10px">Owner and country come from Team Cymru's IP-to-ASN service. Reputation checks use Spamhaus, DroneBL and Feodo Tracker, plus ThreatFox and AbuseIPDB if you've added keys in Settings. Process names for other users' programs need admin rights.</p>
   </section>
 
   <!-- ============================ INVESTIGATE: NMAP ============================ -->

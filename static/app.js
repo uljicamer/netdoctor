@@ -537,6 +537,70 @@ $("#lan-scan").onclick = async () => {
 $("#lan-stop").onclick = () => LAN.job && api("/api/stop", { job: LAN.job });
 $$(".tab-btn").forEach(b => b.addEventListener("click", async () => { if (b.dataset.tab === "lan" && !LAN.view) { try { lanRender(await api("/api/lan/inventory")); } catch {} } }));
 
+// ---------------------------------------------------------------- connections
+const CN = { job: null, rows: {}, intel: {}, active: new Set(), beacons: {}, done: false };
+const RANKV = { malicious: 3, suspicious: 2, clean: 0, local: -1, unknown: 0 };
+function cnVerdict(r) {
+  const ii = CN.intel[r.raddr] || {};
+  const bk = CN.beacons[`${r.proc}|${r.raddr}|${r.rport}`];
+  let v = ii.verdict === "malicious" ? "malicious" : (ii.verdict === "suspicious" || r.flags.length || bk) ? "suspicious" : ii.verdict || "pending";
+  return v;
+}
+function cnRender() {
+  const showLocal = $("#cn-local").checked, onlyFlag = $("#cn-flagged").checked, q = $("#cn-filter").value.trim().toLowerCase();
+  let rows = Object.values(CN.rows).map(r => ({ r, v: cnVerdict(r), ii: CN.intel[r.raddr] || {} }));
+  const all = rows.filter(x => x.ii.scope !== "local" || showLocal);
+  rows = all.filter(x => (!onlyFlag || x.v === "malicious" || x.v === "suspicious") &&
+    (!q || [x.r.proc, x.r.raddr, x.r.path, x.ii.org, x.ii.cc, x.ii.host, String(x.r.rport)].some(v => (v || "").toString().toLowerCase().includes(q))));
+  rows.sort((a, b) => (RANKV[b.v] ?? 0) - (RANKV[a.v] ?? 0) || a.r.proc.localeCompare(b.r.proc) || a.r.raddr.localeCompare(b.r.raddr));
+  const nMal = all.filter(x => x.v === "malicious").length, nSus = all.filter(x => x.v === "suspicious").length;
+  const procs = new Set(all.map(x => x.r.proc)), hosts = new Set(all.map(x => x.r.raddr));
+  $("#cn-sum").innerHTML = `<span class="chip">${all.length} connection${all.length === 1 ? "" : "s"}</span><span class="chip">${procs.size} program${procs.size === 1 ? "" : "s"}</span><span class="chip">${hosts.size} remote host${hosts.size === 1 ? "" : "s"}</span>` +
+    (nMal ? `<span class="chip bad-red">${nMal} malicious</span>` : "") + (nSus ? `<span class="chip bad">${nSus} suspicious</span>` : "") + (!nMal && !nSus && CN.done && all.length ? `<span class="chip good">nothing flagged</span>` : "");
+  const nb = $("#nb-conns"); nb.className = "nb " + (nMal ? "fail" : nSus ? "warn" : CN.done ? "ok" : ""); nb.textContent = nMal || nSus || (CN.done && all.length ? "✓" : "");
+  if (!rows.length) { $("#cn-table").innerHTML = `<div class="empty" style="border:0">${Object.keys(CN.rows).length ? "Nothing matches the filter." : "No connections yet."}</div>`; return; }
+  $("#cn-table").innerHTML = `<table><tr><th>Verdict</th><th>Program</th><th>Remote</th><th>Host</th><th>Owner</th><th></th><th>Why</th><th></th></tr>${rows.slice(0, 600).map(({ r, v, ii }) => {
+    const bk = CN.beacons[`${r.proc}|${r.raddr}|${r.rport}`];
+    const flags = [...(ii.flags || []).map(f => `<span class="flag m">${esc(f)}</span>`), ...r.flags.map(f => `<span class="flag s">${esc(f)}</span>`),
+      bk ? `<span class="flag s">reconnects every ~${bk}s (beacon-like)</span>` : ""].join("");
+    const gone = CN.done ? false : !CN.active.has(r.key);
+    const st = v === "pending" ? "pending" : v === "local" ? "info" : v;
+    return `<tr class="${v} ${gone ? "gone" : ""}"><td><span class="st ${st === "clean" ? "clean" : st}">${v === "pending" ? "checking" : v === "local" ? "LAN" : v === "clean" ? "ok" : v}</span></td>
+      <td class="proc" title="${esc(r.path || "")}"><b>${esc(r.proc)}</b><span class="pid">${r.pid ?? ""}</span></td>
+      <td class="mono">${esc(r.raddr)}:${r.rport}</td><td class="muted">${esc(ii.host || "")}</td><td>${esc(ii.org || (ii.scope === "local" ? "local network" : ""))}</td>
+      <td>${ii.cc ? `<span class="cc">${esc(ii.cc)}</span>` : ""}</td><td>${flags}</td>
+      <td>${ii.scope === "internet" ? `<button class="linkbtn cn-intel" data-ip="${esc(r.raddr)}" title="Full lookup in Threat intel">intel</button>` : ""}</td></tr>`;
+  }).join("")}</table>${rows.length > 600 ? `<div class="muted small" style="padding:8px 12px">Showing 600 of ${rows.length}. Use the filter.</div>` : ""}`;
+  $$("#cn-table .cn-intel").forEach(b => b.onclick = () => { $("#ioc-in").value = b.dataset.ip; gotoTab("intel"); $("#ioc-run").click(); });
+}
+$("#cn-run").onclick = async () => {
+  Object.assign(CN, { rows: {}, intel: {}, active: new Set(), beacons: {}, done: false });
+  const watch = +$("#cn-watch").value, prog = $("#cn-progress");
+  $("#cn-run").disabled = true; $("#cn-stop").disabled = false; $("#cn-msg").innerHTML = "";
+  prog.classList.toggle("hidden", !watch); $("#cn-bar").style.width = "0";
+  cnRender();
+  try {
+    await stream("/api/conns", { watch }, ev => {
+      if (ev.type === "start") CN.job = ev.job;
+      else if (ev.type === "conns") {
+        ev.rows.forEach(r => CN.rows[r.key] = r); CN.active = new Set(ev.active);
+        if (watch) { $("#cn-bar").style.width = Math.min(100, 100 * ev.elapsed / watch) + "%"; $("#cn-pct").textContent = `watching… ${ev.elapsed}s / ${watch}s · ${Object.keys(CN.rows).length} connections seen`; }
+        cnRender();
+      } else if (ev.type === "intel") { CN.intel[ev.ip] = ev; cnRender(); }
+      else if (ev.type === "beacons") { ev.items.forEach(b => CN.beacons[b.key] = b.every); cnRender(); }
+    });
+  } catch (e) { $("#cn-msg").innerHTML = `<div class="note err">${esc(e.message)}</div>`; }
+  CN.done = true; CN.job = null; prog.classList.add("hidden");
+  $("#cn-run").disabled = false; $("#cn-stop").disabled = true; $("#cn-run").textContent = "Run again";
+  const mal = Object.values(CN.rows).filter(r => cnVerdict(r) === "malicious");
+  if (mal.length) $("#cn-msg").innerHTML = `<div class="note err">${mal.length} connection(s) go to addresses on threat lists (${esc([...new Set(mal.map(r => r.proc))].join(", "))}). Check those programs: where they're installed, whether you recognise them, and run a full antivirus scan.</div>`;
+  else if (!INFO.admin) $("#cn-msg").innerHTML = `<div class="note">Not running as admin, so some programs may show without a name or path.</div>`;
+  cnRender();
+};
+$("#cn-stop").onclick = () => CN.job && api("/api/stop", { job: CN.job });
+["#cn-flagged", "#cn-local"].forEach(x => $(x).onchange = cnRender);
+$("#cn-filter").oninput = cnRender;
+
 // ---------------------------------------------------------------- monitor
 const MON = { samples: [], total: 0, started: null, incidents: [], running: false, cfg: {}, win: 900, timer: null };
 const SERIES = [

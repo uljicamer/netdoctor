@@ -421,3 +421,15 @@ main { flex: 1; min-width: 0; max-width: 1240px; margin: 0 auto; padding: 22px 2
   main { padding: 16px; }
   .home-cards { grid-template-columns: 1fr; }
 }
+
+/* connections */
+.cn-bar { display: flex; gap: 14px; align-items: center; margin-bottom: 10px; flex-wrap: wrap; }
+.cn-bar label { display: flex; align-items: center; gap: 6px; color: var(--muted); cursor: pointer; }
+.cn-bar #cn-sum { display: flex; gap: 6px; flex-wrap: wrap; }
+.cn-filter { width: 260px; padding: 5px 9px; font-size: 13px; }
+#cn-table td { padding: 5px 12px; font-size: 13px; }
+#cn-table tr.malicious td { background: rgba(255,107,107,.07); } #cn-table tr.suspicious td { background: rgba(245,183,78,.06); }
+#cn-table tr.gone td { opacity: .5; }
+#cn-table .proc b { font-weight: 600; } #cn-table .proc .pid { color: var(--skip); font-family: var(--mono); font-size: 11px; margin-left: 4px; }
+#cn-table .flag { display: block; font-size: 11.5px; } #cn-table .flag.m { color: var(--fail); } #cn-table .flag.s { color: var(--warn); }
+.cc { font-family: var(--mono); font-size: 11px; padding: 1px 5px; border: 1px solid var(--line); border-radius: 3px; }

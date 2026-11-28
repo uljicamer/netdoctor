@@ -2845,6 +2845,347 @@ ConvertTo-Json -InputObject $g -Compress -Depth 3''' % days, timeout=120)
     yield {"type": "end", "code": 0}
 
 
+# ---------------------------------------------------------------- security events, tampering, internet exposure
+
+FIXES.update({
+    "secevents": {"all": ["Many failed logins from one address = someone guessing passwords. If it comes from the internet, stop exposing that service (RDP/SSH) directly; use a VPN.",
+                          "Unknown new accounts or new admins: check who created them (raw output shows 'by'), remove what you don't recognise, and change passwords.",
+                          "A cleared security log is a classic attacker clean-up step. Treat the machine as possibly compromised."],
+                  "win": ["Lock out password guessing (admin): `net accounts /lockoutthreshold:5 /lockoutduration:30 /lockoutwindow:30`",
+                          "Review local users and admins: `lusrmgr.msc` (Pro) or `net user` and `net localgroup Administrators`",
+                          "Remove a user: `net user <name> /delete`"],
+                  "linux": ["Install fail2ban to block SSH password guessing: `sudo apt install fail2ban`",
+                            "Prefer SSH keys: set `PasswordAuthentication no` in /etc/ssh/sshd_config",
+                            "Review users: `getent passwd | awk -F: '$3>=1000'` and sudoers: `getent group sudo`"]},
+    "tampering": {"all": ["Malware commonly adds antivirus exclusions, edits the hosts file to block security sites, or installs a root certificate to read HTTPS traffic."],
+                  "win": ["Review/remove Defender exclusions: Windows Security > Virus & threat protection > Manage settings > Exclusions, or (admin PowerShell) `Remove-MpPreference -ExclusionPath '<path>'`",
+                          "Edit the hosts file (as admin): `notepad C:\\Windows\\System32\\drivers\\etc\\hosts`",
+                          "Inspect root certificates: `certlm.msc` (computer) and `certmgr.msc` (user) > Trusted Root Certification Authorities",
+                          "Remove a proxy auto-config script: Settings > Network & internet > Proxy > Use setup script: Off"],
+                  "linux": ["Edit hosts: `sudoedit /etc/hosts`; custom CAs live in /usr/local/share/ca-certificates (then `sudo update-ca-certificates`)"],
+                  "mac": ["Edit hosts: `sudo nano /etc/hosts`; certificates: Keychain Access > System > Certificates"]},
+    "exposure": {"all": ["Everything listed here can be reached by anyone on the internet. Shodan scans the whole internet regularly, so attackers see the same list.",
+                         "Close it on the router: remove port-forwards you don't need, turn off UPnP, disable remote management.",
+                         "Services that must stay reachable (e.g. a VPN) should be up to date. Listed CVEs mean the version Shodan saw is known to be vulnerable."]},
+})
+
+ADMIN_SID = "S-1-5-32-544"
+
+
+def cap(s):
+    return s[:1].upper() + s[1:]
+
+
+@check("secevents", "Security events (7 days)", "Failed logins / password guessing, remote logins, new users and admins, cleared logs, new services.", group="security")
+def chk_secevents():
+    if IS_WIN:
+        if not is_admin():
+            return R("skip", "Reading the Windows Security log needs admin rights. Restart NetDoctor as administrator for this check.")
+        j, raw = ps(r'''
+$out=New-Object System.Collections.ArrayList
+function D($e){ $x=[xml]$e.ToXml(); $d=@{}; foreach($f in $x.Event.EventData.Data){ $d[$f.Name]="$($f.'#text')" }; $d }
+function Add($e,$d){ [void]$out.Add([pscustomobject]@{id=[int]$e.Id; t=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); user=$d['TargetUserName']; dom=$d['TargetDomainName']; ip=$d['IpAddress']; ltype=$d['LogonType']; by=$d['SubjectUserName']; tsid=$d['TargetSid']; msid=$d['MemberSid']; svc=$d['ServiceName']; img=$d['ImagePath']; task=$d['TaskName']}) }
+$w='TimeCreated[timediff(@SystemTime) <= 604800000]'
+foreach($e in @(Get-WinEvent -LogName Security -FilterXPath "*[System[EventID=4625 and $w]]" -MaxEvents 3000 -ErrorAction SilentlyContinue)){ Add $e (D $e) }
+foreach($e in @(Get-WinEvent -LogName Security -FilterXPath "*[System[EventID=4624 and $w]] and *[EventData[Data[@Name='LogonType']='10']]" -MaxEvents 300 -ErrorAction SilentlyContinue)){ Add $e (D $e) }
+foreach($e in @(Get-WinEvent -LogName Security -FilterXPath "*[System[(EventID=4720 or EventID=4732 or EventID=4728 or EventID=4756 or EventID=1102 or EventID=4698) and $w]]" -MaxEvents 300 -ErrorAction SilentlyContinue)){ Add $e (D $e) }
+foreach($e in @(Get-WinEvent -LogName System -FilterXPath "*[System[(EventID=7045 or EventID=104) and $w]]" -MaxEvents 200 -ErrorAction SilentlyContinue)){ Add $e (D $e) }
+ConvertTo-Json -InputObject @($out.ToArray()) -Compress''', timeout=120)
+        ev = [e for e in aslist(j) if isinstance(e, dict)]
+        if j is None and raw and not raw.strip().startswith("["):
+            return R("skip", "Couldn't read the event logs.", raw)
+        fails = [e for e in ev if e["id"] == 4625]
+        rdp = [e for e in ev if e["id"] == 4624]
+        users = [e for e in ev if e["id"] == 4720]
+        admins = [e for e in ev if e["id"] in (4732, 4728, 4756) and (e.get("tsid") == ADMIN_SID or re.search(r"admin", e.get("user") or "", re.I))]
+        cleared = [e for e in ev if e["id"] in (1102, 104)]
+        svcs = [e for e in ev if e["id"] == 7045]
+        tasks = [e for e in ev if e["id"] == 4698]
+    elif IS_LINUX:
+        if shutil.which("journalctl"):
+            rc, out = run(["journalctl", "--since", "-7d", "--no-pager", "-q", "-o", "short-iso", "-t", "sshd", "-t", "sshd-session", "-t", "useradd",
+                           "-t", "usermod", "-t", "gpasswd", "-t", "sudo", "-t", "groupadd"], 60)
+        else:
+            out, rc = rd("/var/log/auth.log"), 0
+        if not out.strip() and not is_admin():
+            return R("skip", NEED_ADMIN)
+        ev = []
+        for l in out.splitlines():
+            t = l[:16].replace("T", " ")
+            m = re.search(r"Failed password for (?:invalid user )?(\S+) from (\S+)", l)
+            if m:
+                ev.append({"id": 4625, "t": t, "user": m.group(1), "ip": m.group(2)})
+                continue
+            m = re.search(r"Accepted \w+ for (\S+) from (\S+)", l)
+            if m:
+                ev.append({"id": 4624, "t": t, "user": m.group(1), "ip": m.group(2)})
+                continue
+            m = re.search(r"new user: name=([^,\s]+)", l)
+            if m:
+                ev.append({"id": 4720, "t": t, "user": m.group(1)})
+                continue
+            m = re.search(r"add '([^']+)' to (?:shadow )?group '(sudo|wheel|admin)'|user (\S+) added by \S+ to group (sudo|wheel|admin)", l)
+            if m:
+                ev.append({"id": 4732, "t": t, "user": m.group(1) or m.group(3)})
+        fails = [e for e in ev if e["id"] == 4625]
+        rdp = [e for e in ev if e["id"] == 4624]
+        users = [e for e in ev if e["id"] == 4720]
+        admins = [e for e in ev if e["id"] == 4732]
+        cleared, svcs, tasks = [], [], []
+    else:
+        return R("info", "Security-event review isn't available on macOS here; use Console.app.")
+    def pub(ip):
+        try:
+            return ipaddress.ip_address(ip).is_global
+        except ValueError:
+            return False
+    by_ip = {}
+    for e in fails:
+        k = e.get("ip") or "-"
+        by_ip[k] = by_ip.get(k, 0) + 1
+    top = sorted(by_ip.items(), key=lambda x: -x[1])[:8]
+    remote_ok = [e for e in rdp if pub(e.get("ip"))]
+    sus_svcs = [e for e in svcs if SUS_PATH.search(e.get("img") or "") or HIGH_RX.search(e.get("img") or "")]
+    lines = ["Failed logins: %d" % len(fails)] + ["   %5d× from %s" % (n, ip) for ip, n in top]
+    lines += ["", "%s logins: %d" % ("Remote Desktop" if IS_WIN else "SSH", len(rdp))] + ["   %s  %s from %s" % (e["t"], e.get("user"), e.get("ip")) for e in rdp[:15]]
+    lines += ["", "New user accounts: %d" % len(users)] + ["   %s  %s (by %s)" % (e["t"], e.get("user"), e.get("by") or "?") for e in users]
+    lines += ["", "Added to admin groups: %d" % len(admins)] + ["   %s  %s → %s (by %s)" % (e["t"], e.get("msid") or e.get("user"), e.get("user") if IS_WIN else "sudo", e.get("by") or "?") for e in admins]
+    if IS_WIN:
+        lines += ["", "Event logs cleared: %d" % len(cleared)] + ["   %s  by %s" % (e["t"], e.get("by") or "?") for e in cleared]
+        lines += ["", "New services installed: %d" % len(svcs)] + ["   %s  %s: %s" % (e["t"], e.get("svc"), (e.get("img") or "")[:150]) for e in svcs[:20]]
+        if tasks:
+            lines += ["", "Scheduled tasks created: %d" % len(tasks)] + ["   %s  %s (by %s)" % (e["t"], e.get("task"), e.get("by")) for e in tasks[:15]]
+    raw = "\n".join(lines)
+    bad, meh = [], []
+    if cleared:
+        bad.append("event log was cleared %d time(s)" % len(cleared))
+    if sus_svcs:
+        bad.append("new service(s) running from suspicious locations: %s" % ", ".join(e.get("svc") or "?" for e in sus_svcs[:3]))
+    brute = [(ip, n) for ip, n in top if n >= 20]
+    if brute:
+        ext = [x for x in brute if pub(x[0])]
+        (bad if ext else meh).append("password guessing: %s" % ", ".join("%d failed logins from %s" % (n, ip) for ip, n in brute[:3]) + (" (from the internet)" if ext else ""))
+    elif len(fails) >= 50:
+        meh.append("%d failed logins" % len(fails))
+    if remote_ok:
+        meh.append("%d %s login(s) from internet addresses (%s)" % (len(remote_ok), "RDP" if IS_WIN else "SSH", ", ".join(sorted({e["ip"] for e in remote_ok})[:3])))
+    if admins:
+        meh.append("%d account(s) added to an admin group" % len(admins))
+    if users:
+        meh.append("%d new user account(s): %s" % (len(users), ", ".join(e.get("user") or "?" for e in users[:3])))
+    if bad:
+        return R("fail", cap("; ".join(bad + meh)) + ".", raw, fixes("secevents"))
+    if meh:
+        return R("warn", cap("; ".join(meh)) + ".", raw, fixes("secevents"))
+    return R("pass", "Nothing suspicious in 7 days: %d failed login(s), no new users or admins%s." % (len(fails), ", no cleared logs" if IS_WIN else ""), raw)
+
+
+MITM_BAD = re.compile(r"Superfish|eDellRoot|DSDTestProvider|Komodia|PrivDog|WebSafety", re.I)
+MITM_INSPECT = re.compile(r"Avast|AVG|Kaspersky|ESET|Bitdefender|Fortinet|FortiGate|Sophos|Zscaler|Netskope|Fiddler|Charles Proxy|mitmproxy|PortSwigger|Burp|"
+                          r"Cisco Umbrella|Palo Alto|Blue Coat|Forcepoint|Check Point|Cloudflare for Teams|Cloudflare Gateway|Norton|McAfee|Trend Micro|"
+                          r"Dr\.Web|Adguard|Kaspersky Anti-Virus Personal Root", re.I)
+HOSTS_SENSITIVE = re.compile(r"microsoft|windowsupdate|msftncsi|google|gstatic|apple|icloud|facebook|paypal|bank|defender|smartscreen|avast|avg\.|"
+                             r"kaspersky|eset|bitdefender|malwarebytes|norton|mcafee|sophos|virustotal|clamav|github|steam|epicgames", re.I)
+BROAD_HOSTS = {"<all_urls>", "*://*/*", "http://*/*", "https://*/*"}
+
+
+def _browser_exts():
+    home = os.path.expanduser("~")
+    if IS_WIN:
+        la = os.environ.get("LOCALAPPDATA", os.path.join(home, "AppData", "Local"))
+        roots = [("Chrome", os.path.join(la, "Google", "Chrome", "User Data")), ("Edge", os.path.join(la, "Microsoft", "Edge", "User Data")),
+                 ("Brave", os.path.join(la, "BraveSoftware", "Brave-Browser", "User Data"))]
+        ff = os.path.join(os.environ.get("APPDATA", ""), "Mozilla", "Firefox", "Profiles")
+    elif IS_MAC:
+        sup = os.path.join(home, "Library", "Application Support")
+        roots = [("Chrome", os.path.join(sup, "Google", "Chrome")), ("Edge", os.path.join(sup, "Microsoft Edge")), ("Brave", os.path.join(sup, "BraveSoftware", "Brave-Browser"))]
+        ff = os.path.join(sup, "Firefox", "Profiles")
+    else:
+        if os.environ.get("SUDO_USER"):
+            home = os.path.join("/home", os.environ["SUDO_USER"])
+        roots = [("Chrome", os.path.join(home, ".config", "google-chrome")), ("Chromium", os.path.join(home, ".config", "chromium")),
+                 ("Edge", os.path.join(home, ".config", "microsoft-edge")), ("Brave", os.path.join(home, ".config", "BraveSoftware", "Brave-Browser"))]
+        ff = os.path.join(home, ".mozilla", "firefox")
+    out = []
+    for browser, root in roots:
+        if not os.path.isdir(root):
+            continue
+        for prof in os.listdir(root):
+            ed = os.path.join(root, prof, "Extensions")
+            if not (prof == "Default" or prof.startswith("Profile")) or not os.path.isdir(ed):
+                continue
+            for eid in os.listdir(ed):
+                vers = sorted(os.listdir(os.path.join(ed, eid))) if os.path.isdir(os.path.join(ed, eid)) else []
+                if not vers:
+                    continue
+                vd = os.path.join(ed, eid, vers[-1])
+                try:
+                    with open(os.path.join(vd, "manifest.json"), encoding="utf-8-sig") as f:
+                        mf = json.load(f)
+                except (OSError, ValueError):
+                    continue
+                name = mf.get("name", eid)
+                if name.startswith("__MSG_"):
+                    key = name[6:-2]
+                    for loc in ("en", "en_US", mf.get("default_locale") or "en"):
+                        try:
+                            with open(os.path.join(vd, "_locales", loc, "messages.json"), encoding="utf-8-sig") as f:
+                                msgs = json.load(f)
+                            hit = next((v.get("message") for k, v in msgs.items() if k.lower() == key.lower()), None)
+                            if hit:
+                                name = hit
+                                break
+                        except (OSError, ValueError):
+                            continue
+                perms = set(map(str, mf.get("permissions", []) + mf.get("host_permissions", []) + sum((c.get("matches", []) for c in mf.get("content_scripts", []) if isinstance(c, dict)), [])))
+                broad = bool(perms & BROAD_HOSTS)
+                out.append({"browser": browser, "profile": prof, "id": eid, "name": name, "version": mf.get("version"), "broad": broad,
+                            "sensitive": sorted(perms & {"webRequest", "webRequestBlocking", "cookies", "debugger", "proxy", "nativeMessaging", "management", "history"})})
+    if os.path.isdir(ff):
+        for prof in os.listdir(ff):
+            try:
+                with open(os.path.join(ff, prof, "extensions.json"), encoding="utf-8") as f:
+                    data = json.load(f)
+            except (OSError, ValueError):
+                continue
+            for a in data.get("addons", []):
+                if a.get("location") == "app-profile" and a.get("type") == "extension":
+                    perms = set((a.get("userPermissions") or {}).get("origins", []) + (a.get("userPermissions") or {}).get("permissions", []))
+                    out.append({"browser": "Firefox", "profile": prof, "id": a.get("id"), "name": (a.get("defaultLocale") or {}).get("name") or a.get("id"),
+                                "version": a.get("version"), "broad": bool(perms & BROAD_HOSTS), "sensitive": sorted(perms & {"webRequest", "cookies", "proxy", "nativeMessaging", "management"}),
+                                "disabled": not a.get("active", True)})
+    return out
+
+
+@check("tampering", "Tampering", "Antivirus exclusions, hosts-file hijacks, HTTPS-intercepting root certificates, proxy scripts, browser extensions.", group="security")
+def chk_tampering():
+    bad, meh, info, lines = [], [], [], []
+    hosts_lines, roots, excl, pac = [], [], None, ""
+    if IS_WIN:
+        j, raw = ps(r'''
+$mp=Get-MpPreference -ErrorAction SilentlyContinue
+$ex=[pscustomobject]@{paths=@($mp.ExclusionPath | Where-Object {$_}); procs=@($mp.ExclusionProcess | Where-Object {$_}); exts=@($mp.ExclusionExtension | Where-Object {$_})}
+$roots=@(Get-ChildItem Cert:\LocalMachine\Root, Cert:\CurrentUser\Root -ErrorAction SilentlyContinue | ForEach-Object { [pscustomobject]@{subj="$($_.Subject)"; nb=$_.NotBefore.ToString('yyyy-MM-dd'); thumb="$($_.Thumbprint)"} })
+$pac=(Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Internet Settings' -ErrorAction SilentlyContinue).AutoConfigURL
+[pscustomobject]@{ex=$ex; roots=$roots; pac="$pac"} | ConvertTo-Json -Compress -Depth 4''', timeout=60)
+        j = j or {}
+        excl = j.get("ex") or {}
+        roots = [r.get("subj", "") for r in aslist(j.get("roots"))]
+        pac = j.get("pac") or ""
+        hosts_path = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "drivers", "etc", "hosts")
+    else:
+        hosts_path = "/etc/hosts"
+        if IS_LINUX:
+            for d in ("/usr/local/share/ca-certificates", "/etc/pki/ca-trust/source/anchors"):
+                for root, _, files in (os.walk(d) if os.path.isdir(d) else []):
+                    roots += [os.path.join(root, f) for f in files]
+        else:
+            out = run(["security", "find-certificate", "-a", "/Library/Keychains/System.keychain"])[1]
+            roots = re.findall(r'"labl"<blob>="([^"]+)"', out)
+    for l in rd(hosts_path).splitlines():
+        s_ = l.split("#")[0].strip()
+        if not s_:
+            continue
+        p = s_.split()
+        if len(p) >= 2 and not all(h in ("localhost", "localhost.localdomain", "ip6-localhost", "ip6-loopback", "broadcasthost", socket.gethostname(),
+                                         "ip6-allnodes", "ip6-allrouters", "ip6-localnet", "ip6-mcastprefix") or h.startswith(socket.gethostname()) for h in p[1:]):
+            hosts_lines.append(s_)
+    hijack = [h for h in hosts_lines if HOSTS_SENSITIVE.search(h)]
+    if hijack:
+        (bad if any(re.search(r"defender|smartscreen|update|avast|avg\.|kaspersky|eset|bitdefender|malwarebytes|norton|mcafee|sophos|virustotal", h, re.I) for h in hijack) else meh).append(
+            "hosts file redirects/blocks %d well-known domain(s)" % len(hijack))
+    elif hosts_lines:
+        info.append("%d custom hosts-file entr%s" % (len(hosts_lines), "y" if len(hosts_lines) == 1 else "ies"))
+    if IS_WIN:
+        paths = [x for x in aslist(excl.get("paths"))]
+        if any("N/A" in str(x) for x in paths + aslist(excl.get("procs"))):
+            info.append("Defender exclusions not readable without admin")
+            paths = []
+        allx = paths + aslist(excl.get("procs")) + ["*" + x if not str(x).startswith(".") else "*" + x for x in aslist(excl.get("exts"))]
+        allx = [x for x in allx if x and "N/A" not in str(x)]
+        risky = [x for x in allx if re.search(r"^[A-Za-z]:\\?$|\\Users\\?$|\\(Temp|AppData|Downloads|Desktop|Public)(\\|$)|^\*\.(exe|dll|ps1|bat|vbs|js|scr)$", str(x), re.I)]
+        if risky:
+            bad.append("Defender skips risky locations: %s" % ", ".join(map(str, risky[:3])))
+        elif allx:
+            meh.append("Defender has %d exclusion(s): %s" % (len(allx), ", ".join(map(str, allx[:3]))))
+        if pac:
+            meh.append("a proxy auto-config script is set (%s)" % pac)
+    badroots = [r for r in roots if MITM_BAD.search(r)]
+    inspect = sorted({MITM_INSPECT.search(r).group(0) for r in roots if MITM_INSPECT.search(r)})
+    if badroots:
+        bad.append("known-malicious root certificate installed: %s" % ", ".join(badroots[:2]))
+    if inspect:
+        info.append("HTTPS inspection certificate from %s (normal if that's your antivirus or company)" % ", ".join(inspect))
+    if not IS_WIN and roots:
+        info.append("%d custom root certificate(s)" % len(roots) if IS_LINUX else "%d certificate(s) in the System keychain" % len(roots))
+    exts = []
+    try:
+        exts = _browser_exts()
+    except Exception as e:
+        lines.append("Browser extensions: couldn't read (%s)" % e)
+    powerful = [e for e in exts if e["broad"] and e["sensitive"] and not e.get("disabled")]
+    if exts:
+        info.append("%d browser extension(s), %d can read and change every site" % (len(exts), len(powerful)))
+    lines += ["Hosts file entries:"] + (["   " + h for h in hosts_lines] or ["   none"])
+    if IS_WIN:
+        lines += ["", "Defender exclusions: %s" % (json.dumps(excl) if excl else "none")]
+        lines += ["Proxy auto-config: %s" % (pac or "none")]
+    lines += ["", "Root certificates of note: %s" % (", ".join(badroots + inspect) or "none")]
+    lines += ["", "Browser extensions (%d):" % len(exts)] + ["   %-8s %-12s %-40s %s%s%s" % (e["browser"], e["profile"][:12], (e["name"] or "")[:40], e.get("version") or "",
+                                                                                           "  [ALL SITES: %s]" % ",".join(e["sensitive"]) if e in powerful else "", "  (disabled)" if e.get("disabled") else "")
+                                                         for e in sorted(exts, key=lambda x: (x not in powerful, x["browser"], x["name"] or ""))]
+    raw = "\n".join(lines)
+    tail = (" Also: " + "; ".join(info) + ".") if info else ""
+    if bad:
+        return R("fail", cap("; ".join(bad + meh)) + "." + tail, raw, fixes("tampering"))
+    if meh:
+        return R("warn", cap("; ".join(meh)) + "." + tail, raw, fixes("tampering"))
+    return R("pass", "No signs of tampering." + tail, raw)
+
+
+EXPOSURE_RISKY = {21, 23, 25, 110, 135, 139, 143, 445, 1433, 1900, 2375, 3306, 3389, 5432, 5555, 5800, 5900, 6379, 7547, 8080, 8443, 9200, 11211, 27017}
+
+
+@check("exposure", "Internet exposure", "What the internet sees on your public IP: open ports and known vulnerabilities (Shodan InternetDB).", group="netsec")
+def chk_exposure():
+    if CTX.get("internet") is False:
+        return R("skip", "Skipped: no internet connection.")
+    try:
+        kv = dict(l.split("=", 1) for l in fetch_text("https://1.1.1.1/cdn-cgi/trace", 6).splitlines() if "=" in l)
+        ip = kv.get("ip")
+    except Exception:
+        ip = public_ip()
+    if not ip or ":" in ip:
+        return R("skip", "Couldn't determine a public IPv4 address.")
+    try:
+        st, j = jreq("https://internetdb.shodan.io/" + ip, timeout=12)
+    except Exception as e:
+        return R("skip", "Shodan InternetDB unreachable: %s" % err_reason(e))
+    link = "https://www.shodan.io/host/" + ip
+    if st == 404:
+        return R("pass", "Shodan sees nothing open on your public IP %s, so nothing is reachable from the internet." % ip,
+                 "InternetDB: no information for %s (no open ports seen in its scans)." % ip, data={"ip": ip})
+    if st != 200 or not isinstance(j, dict):
+        return R("skip", "InternetDB returned HTTP %s." % st)
+    ports, vulns, tags, hosts, cpes = j.get("ports") or [], j.get("vulns") or [], j.get("tags") or [], j.get("hostnames") or [], j.get("cpes") or []
+    raw = "\n".join(["Public IP: %s   (%s)" % (ip, link), "Open ports seen from the internet: %s" % (", ".join(map(str, ports)) or "none"),
+                     "Software: %s" % (", ".join(cpes) or "-"), "Known vulnerabilities: %s" % (", ".join(vulns[:40]) or "none"),
+                     "Tags: %s" % (", ".join(tags) or "-"), "Hostnames: %s" % (", ".join(hosts[:10]) or "-"),
+                     "", "Note: Shodan rescans every few days, so recent changes may not show yet. If your ISP shares one IP between customers (CGNAT), this may not be your device."])
+    data = {"ip": ip, "ports": ports}
+    if re.search(r"compromised|malware|c2|botnet", " ".join(tags), re.I):
+        return R("fail", "Shodan tags your IP %s as %s." % (ip, ", ".join(tags)), raw, fixes("exposure") + fixes("ip_reputation"), data)
+    if vulns:
+        return R("fail", "Reachable from the internet with %d known vulnerabilit%s (%s) on port(s) %s." % (
+            len(vulns), "y" if len(vulns) == 1 else "ies", ", ".join(vulns[:3]), ", ".join(map(str, ports))), raw, fixes("exposure"), data)
+    risky = [p for p in ports if p in EXPOSURE_RISKY]
+    if risky:
+        return R("warn", "Risky service(s) reachable from the internet on %s: port(s) %s." % (ip, ", ".join(map(str, risky))), raw, fixes("exposure"), data)
+    if ports:
+        return R("info", "Port(s) %s on %s are reachable from the internet. Fine if you host something on purpose (VPN, server)." % (", ".join(map(str, ports)), ip), raw, fixes("exposure"), data)
+    return R("pass", "Shodan sees nothing open on %s." % ip, raw, data=data)
+
+
 CHECK_MAP = {c["id"]: c for c in CHECKS}
 
 
@@ -4881,6 +5222,253 @@ def cleanup_old_binary():
             pass
 
 
+# --------------------------------------------------------------------------- connections: what is this PC talking to?
+
+def dns_txt(name, server=None, timeout=3):
+    """Raw DNS TXT query (used for Team Cymru IP-to-ASN lookups)."""
+    server = server or next((s for s in dns_servers() if ":" not in s and not s.startswith("127.")), "1.1.1.1")
+    tid = secrets.randbelow(65536)
+    pkt = struct.pack(">HHHHHH", tid, 0x0100, 1, 0, 0, 0) + b"".join(bytes([len(p)]) + p.encode() for p in name.rstrip(".").split(".")) + b"\x00" + struct.pack(">HH", 16, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(pkt, (server, 53))
+        while True:
+            d, _ = s.recvfrom(4096)
+            if struct.unpack(">H", d[:2])[0] == tid:
+                break
+    except OSError:
+        return []
+    finally:
+        s.close()
+    qd, an = struct.unpack(">HH", d[4:8])
+    o, out = 12, []
+    try:
+        for _ in range(qd):
+            o = _skip_name(d, o) + 4
+        for _ in range(an):
+            o = _skip_name(d, o)
+            t, _c, _ttl, ln = struct.unpack(">HHIH", d[o:o + 10])
+            o += 10
+            if t == 16:
+                rd_, i, parts = d[o:o + ln], 0, []
+                while i < len(rd_):
+                    parts.append(rd_[i + 1:i + 1 + rd_[i]].decode("utf-8", "replace"))
+                    i += 1 + rd_[i]
+                out.append("".join(parts))
+            o += ln
+    except (IndexError, struct.error):
+        pass
+    return out
+
+
+_ASN_CACHE = {}
+
+
+def ip_owner(ip):
+    """(asn, country, as_name) via Team Cymru's free DNS service."""
+    if ip in _ASN_CACHE:
+        return _ASN_CACHE[ip]
+    res = (None, None, None)
+    try:
+        a = ipaddress.ip_address(ip)
+        if a.version == 4:
+            q = ".".join(reversed(ip.split("."))) + ".origin.asn.cymru.com"
+        else:
+            q = ".".join(reversed(a.exploded.replace(":", ""))) + ".origin6.asn.cymru.com"
+        txt = dns_txt(q)
+        if txt:
+            f = [x.strip() for x in txt[0].split("|")]
+            asn = f[0].split()[0] if f and f[0] else None
+            name = None
+            if asn:
+                t2 = dns_txt("AS%s.asn.cymru.com" % asn)
+                if t2:
+                    name = t2[0].split("|")[-1].strip()
+                    name = re.sub(r",\s*[A-Z]{2}$", "", name)
+            res = (asn, f[2] if len(f) > 2 else None, name)
+    except Exception:
+        pass
+    _ASN_CACHE[ip] = res
+    return res
+
+
+SUS_PORTS = {4444: "Metasploit default", 1337: "common backdoor/C2", 31337: "classic backdoor", 6666: "IRC (botnets)", 6667: "IRC (botnets)",
+             6697: "IRC over TLS", 9001: "Tor relay", 9030: "Tor directory", 9050: "Tor SOCKS", 1080: "SOCKS proxy", 3333: "crypto-mining pool",
+             14444: "crypto-mining pool", 14433: "crypto-mining pool", 5555: "ADB / mining pool", 7777: "mining pool / backdoor", 2222: "alt SSH / C2"}
+
+
+def _conn_rows():
+    rows = []
+    if IS_WIN:
+        j, raw = ps(r'''
+$p=@{}; Get-Process | ForEach-Object { $p[[int]$_.Id]=@("$($_.ProcessName)", "$($_.Path)") }
+@(Get-NetTCPConnection -State Established,SynSent -ErrorAction SilentlyContinue | Where-Object { $_.RemoteAddress -notin '127.0.0.1','::1','0.0.0.0','::' } | ForEach-Object { $x=$p[[int]$_.OwningProcess]; [pscustomobject]@{pid=[int]$_.OwningProcess; proc=$(if($x){$x[0]}else{''}); path=$(if($x){$x[1]}else{''}); lport=[int]$_.LocalPort; raddr="$($_.RemoteAddress)"; rport=[int]$_.RemotePort; state="$($_.State)"} }) | ConvertTo-Json -Compress''', timeout=30)
+        for r in aslist(j):
+            rows.append({"pid": r.get("pid"), "proc": r.get("proc") or "?", "path": r.get("path") or "", "lport": r.get("lport"),
+                         "raddr": r.get("raddr"), "rport": r.get("rport"), "state": r.get("state")})
+    elif IS_LINUX and shutil.which("ss"):
+        rc, out = run(["ss", "-tnpH", "state", "established"])
+        for line in out.splitlines():
+            p = line.split()
+            if len(p) < 4:
+                continue
+            l, r = p[2], p[3]
+            raddr, _, rport = r.rpartition(":")
+            lport = l.rpartition(":")[2]
+            m = re.search(r'\(\("([^"]+)",pid=(\d+)', line)
+            pid = int(m.group(2)) if m else None
+            path = ""
+            if pid:
+                try:
+                    path = os.readlink("/proc/%d/exe" % pid)
+                except OSError:
+                    pass
+            raddr = raddr.strip("[]").split("%")[0]
+            if raddr.startswith("::ffff:"):
+                raddr = raddr[7:]
+            if rport.isdigit() and not ipaddress.ip_address(raddr).is_loopback:
+                rows.append({"pid": pid, "proc": m.group(1) if m else "?", "path": path, "lport": int(lport) if lport.isdigit() else 0,
+                             "raddr": raddr, "rport": int(rport), "state": "Established"})
+    elif IS_MAC or (IS_LINUX and shutil.which("lsof")):
+        rc, out = run(["lsof", "-nP", "-iTCP", "-sTCP:ESTABLISHED"])
+        for line in out.splitlines()[1:]:
+            p = line.split()
+            m = re.search(r"([\d.:\[\]a-fA-F]+):(\d+)->([\d.:\[\]a-fA-F]+):(\d+)", line)
+            if len(p) > 2 and m:
+                raddr = m.group(3).strip("[]")
+                if not ipaddress.ip_address(raddr).is_loopback:
+                    rows.append({"pid": int(p[1]), "proc": p[0].replace("\\x20", " "), "path": "", "lport": int(m.group(2)),
+                                 "raddr": raddr, "rport": int(m.group(4)), "state": "Established"})
+    return rows
+
+
+def _ip_intel(ip, feodo):
+    a = ipaddress.ip_address(ip)
+    if not a.is_global:
+        return {"ip": ip, "scope": "local", "flags": [], "verdict": "local"}
+    host, (asn, cc, asname) = par(lambda: rdns(ip, 1.5), lambda: ip_owner(ip))
+    flags, verdict = [], "clean"
+    if a.version == 4:
+        zen = dnsbl_lookup(ip, "zen.spamhaus.org")
+        for c in zen:
+            k, msg = spamhaus_meaning(c)
+            if k == "bad":
+                flags.append("Spamhaus " + msg.split(":")[0])
+                verdict = "malicious"
+        if dnsbl_lookup(ip, "dnsbl.dronebl.org"):
+            flags.append("DroneBL: botnet/abuse")
+            verdict = "malicious"
+        if feodo and ip in feodo:
+            flags.append("Feodo Tracker: botnet C2 server")
+            verdict = "malicious"
+    if cfg_get("abusech"):
+        try:
+            j = _abusech("https://threatfox-api.abuse.ch/api/v1/", data={"query": "search_ioc", "search_term": ip})
+            rows = j.get("data") if j.get("query_status") == "ok" and isinstance(j.get("data"), list) else []
+            if rows:
+                flags.append("ThreatFox: %s" % ", ".join(sorted({r.get("malware_printable") or "?" for r in rows})[:3]))
+                verdict = "malicious"
+        except Exception:
+            pass
+    if cfg_get("abuseipdb"):
+        try:
+            d = abuseipdb_check(ip) or {}
+            sc = d.get("abuseConfidenceScore")
+            if sc is not None and sc >= 25:
+                flags.append("AbuseIPDB %s%% abuse confidence" % sc)
+                verdict = "malicious" if sc >= 75 else ("suspicious" if verdict == "clean" else verdict)
+        except Exception:
+            pass
+    return {"ip": ip, "scope": "internet", "host": host, "asn": asn, "cc": cc, "org": asname, "flags": flags, "verdict": verdict}
+
+
+def _row_flags(r):
+    f = []
+    if r["rport"] in SUS_PORTS:
+        f.append("port %d: %s" % (r["rport"], SUS_PORTS[r["rport"]]))
+    p = r.get("path") or ""
+    if p and ((IS_WIN and SUS_PATH.search(p)) or (not IS_WIN and re.match(r"^(/tmp/|/var/tmp/|/dev/shm/)", p))):
+        f.append("program runs from a temporary/user-writable folder")
+    if p.endswith(" (deleted)"):
+        f.append("program file was deleted after starting")
+    return f
+
+
+def _beacons(seen, min_n=4):
+    """Regular reconnects to the same host by the same process look like malware check-ins."""
+    out = {}
+    for key, times in seen.items():
+        ts = sorted(times)
+        if len(ts) < min_n:
+            continue
+        gaps = [b - a for a, b in zip(ts, ts[1:])]
+        mean = sum(gaps) / len(gaps)
+        if mean < 8:
+            continue
+        sd = (sum((g - mean) ** 2 for g in gaps) / len(gaps)) ** 0.5
+        if sd / mean < 0.25:
+            out[key] = round(mean)
+    return out
+
+
+def conns_events(watch_s, job):
+    watch_s = max(0, min(int(watch_s or 0), 600))
+    yield {"type": "start", "job": job, "cmd": "Connections" + (" (watching %d s)" % watch_s if watch_s else "")}
+    try:
+        feodo = feodo_set()
+    except Exception:
+        feodo = set()
+    known, intel_done, seen = {}, set(), {}
+    t0 = time.time()
+    ex = ThreadPoolExecutor(max_workers=16)
+    futs = {}
+    try:
+        while True:
+            now = time.time()
+            rows = _conn_rows()
+            new = []
+            for r in rows:
+                key = "%s|%s|%s|%s" % (r["pid"], r["raddr"], r["rport"], r["lport"])
+                if key not in known:
+                    r.update(key=key, first=round(now - t0, 1), flags=_row_flags(r))
+                    known[key] = r
+                    new.append(r)
+                    seen.setdefault("%s|%s|%s" % (r["proc"], r["raddr"], r["rport"]), []).append(now)
+                known[key]["last"] = round(now - t0, 1)
+            active = {"%s|%s|%s|%s" % (r["pid"], r["raddr"], r["rport"], r["lport"]) for r in rows}
+            yield {"type": "conns", "rows": new, "active": sorted(active), "elapsed": round(now - t0)}
+            for r in new:
+                ip = r["raddr"]
+                if ip not in intel_done:
+                    intel_done.add(ip)
+                    futs[ex.submit(_ip_intel, ip, feodo)] = ip
+            for f in [f for f in futs if f.done()]:
+                ip = futs.pop(f)
+                try:
+                    yield {"type": "intel", **f.result()}
+                except Exception as e:
+                    yield {"type": "intel", "ip": ip, "error": str(e), "flags": [], "verdict": "unknown"}
+            if job in STOPPED or now - t0 >= watch_s:
+                break
+            b = _beacons(seen)
+            if b:
+                yield {"type": "beacons", "items": [{"key": k, "every": v} for k, v in b.items()]}
+            time.sleep(5)
+        for f in list(futs):
+            ip = futs.pop(f)
+            try:
+                yield {"type": "intel", **f.result(timeout=30)}
+            except Exception as e:
+                yield {"type": "intel", "ip": ip, "error": str(e), "flags": [], "verdict": "unknown"}
+        b = _beacons(seen)
+        if b:
+            yield {"type": "beacons", "items": [{"key": k, "every": v} for k, v in b.items()]}
+    finally:
+        ex.shutdown(wait=False)
+    yield {"type": "end", "code": 0, "stopped": job in STOPPED}
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -5448,6 +6036,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/cve":
                 job = uuid.uuid4().hex[:12]
                 return self._stream(cve_events(body.get("cpes") or [], job))
+            if path == "/api/conns":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(conns_events(body.get("watch") or 0, job))
             if path == "/api/wifi/scan":
                 return self._json(wifi_scan())
             if path == "/api/lan/scan":
