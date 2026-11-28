@@ -2253,6 +2253,141 @@ def fix_events(fid, job):
     yield {"type": "end", "code": code, "stopped": job in STOPPED}
 
 
+# --------------------------------------------------------------------------- continuous monitor
+
+class Monitor:
+    """Background sampler: router, internet host and DNS latency every N seconds, with outage incidents."""
+    MAX = 20000
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.thread = None
+        self.stop_evt = threading.Event()
+        self.samples, self.incidents, self.dropped = [], [], 0
+        self.cfg, self.started, self.stopped_at, self._open = {}, None, None, None
+
+    @property
+    def running(self):
+        return bool(self.thread and self.thread.is_alive())
+
+    # -- probes
+    def _icmp(self, host):
+        p = ping(host, 1, 1)
+        if p.get("missing"):
+            return "missing"
+        return p["avg"] if p["received"] else None
+
+    def _tcp(self, host):
+        for port in (443, 80, 53):
+            st, ms = tcp_connect(host, port, 1.5)
+            if st in ("open", "closed"):
+                return ms
+        return None
+
+    def _probe(self, host, mode):
+        if not host:
+            return None
+        if mode == "icmp":
+            r = self._icmp(host)
+            return None if r == "missing" else r
+        return self._tcp(host)
+
+    def _pick_mode(self, host):
+        if not host:
+            return None
+        for _ in range(2):
+            r = self._icmp(host)
+            if r not in (None, "missing"):
+                return "icmp"
+        for _ in range(2):
+            if self._tcp(host) is not None:
+                return "tcp"
+        return "icmp" if self._icmp(host) != "missing" else "tcp"
+
+    def _dns(self):
+        name, srv = self.cfg["dns_name"], self.cfg.get("dns_server")
+        if srv:
+            try:
+                r = dns_query(srv, name, timeout=2)
+                return r["ms"] if r["rcode"] == 0 else None
+            except Exception:
+                return None
+        ips, err, ms = resolve(name, timeout=2)
+        return ms if ips else None
+
+    # -- control
+    def start(self, interval, target, dns_name):
+        self.stop()
+        ctx_base()
+        gw = CTX.get("gateway")
+        servers = [s for s in dns_servers() if ":" not in s]
+        with self.lock:
+            self.samples, self.incidents, self.dropped, self._open = [], [], 0, None
+            self.cfg = {"interval": interval, "target": target, "dns_name": dns_name, "gateway": gw,
+                        "dns_server": servers[0] if servers else None}
+            self.started, self.stopped_at = time.time(), None
+        self.cfg["gw_mode"], self.cfg["target_mode"] = par(lambda: self._pick_mode(gw), lambda: self._pick_mode(target))
+        self.stop_evt = threading.Event()
+        self.thread = threading.Thread(target=self._loop, daemon=True)
+        self.thread.start()
+
+    def stop(self):
+        if self.running:
+            self.stop_evt.set()
+            self.thread.join(timeout=10)
+            self.stopped_at = time.time()
+            with self.lock:
+                self._close_incident()
+
+    def _close_incident(self):
+        if self._open:
+            self.incidents.append(self._open)
+            self._open = None
+            if len(self.incidents) > 1000:
+                self.incidents = self.incidents[-1000:]
+
+    def _loop(self):
+        c = self.cfg
+        while not self.stop_evt.is_set():
+            t0 = time.time()
+            gw, inet, dns = par(lambda: self._probe(c["gateway"], c["gw_mode"]),
+                                lambda: self._probe(c["target"], c["target_mode"]),
+                                self._dns)
+            kind = None
+            if c["gateway"] and gw is None:
+                kind = "local"
+            elif inet is None:
+                kind = "internet"
+            elif dns is None:
+                kind = "dns"
+            r = lambda v: None if v is None else round(v, 1)
+            with self.lock:
+                self.samples.append([round(t0, 1), r(gw), r(inet), r(dns)])
+                if len(self.samples) > self.MAX:
+                    self.samples = self.samples[1000:]
+                    self.dropped += 1000
+                if kind:
+                    if self._open and self._open["kind"] == kind and t0 - self._open["end"] <= c["interval"] * 2.5:
+                        self._open["end"], self._open["n"] = t0, self._open["n"] + 1
+                    else:
+                        self._close_incident()
+                        self._open = {"kind": kind, "start": t0, "end": t0, "n": 1}
+                else:
+                    self._close_incident()
+            self.stop_evt.wait(max(0.2, c["interval"] - (time.time() - t0)))
+
+    def data(self, since=0):
+        with self.lock:
+            start = max(0, since - self.dropped)
+            inc = list(self.incidents) + ([dict(self._open, ongoing=True)] if self._open else [])
+            return {"running": self.running, "cfg": self.cfg, "started": self.started, "stopped": self.stopped_at,
+                    "total": self.dropped + len(self.samples), "from": self.dropped + start,
+                    "samples": self.samples[start:], "incidents": inc, "now": time.time()}
+
+
+MONITOR = Monitor()
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -2697,6 +2832,14 @@ class Handler(BaseHTTPRequestHandler):
                 "hostname": socket.gethostname(), "python": platform.python_version(),
                 "admin": is_admin(), "nmap": nmap_version(), "subnet": local_subnet(), "version": VERSION,
             })
+        if path == "/api/monitor/data":
+            from urllib.parse import parse_qs
+            q = parse_qs(urlparse(self.path).query)
+            try:
+                since = int((q.get("since") or ["0"])[0])
+            except ValueError:
+                since = 0
+            return self._json(MONITOR.data(since))
         if path == "/api/fixes":
             return self._json(fixes_available())
         if path == "/api/checks":
@@ -2738,6 +2881,19 @@ class Handler(BaseHTTPRequestHandler):
                 build_nmap(body)
                 job = uuid.uuid4().hex[:12]
                 return self._stream(nmap_events(body, job))
+            if path == "/api/monitor/start":
+                interval = float(body.get("interval") or 2)
+                if not 1 <= interval <= 60:
+                    raise ValueError("Interval must be 1–60 seconds.")
+                target = clean_host(body.get("target") or "1.1.1.1")
+                name = (body.get("dns_name") or "google.com").strip()
+                if not re.match(r"^[A-Za-z0-9.-]{1,253}$", name) or "." not in name:
+                    raise ValueError("DNS test name must be a domain like google.com.")
+                MONITOR.start(interval, target, name)
+                return self._json(MONITOR.data(0) | {"samples": []})
+            if path == "/api/monitor/stop":
+                MONITOR.stop()
+                return self._json({"ok": True})
             if path == "/api/fix":
                 job = uuid.uuid4().hex[:12]
                 return self._stream(fix_events(str(body.get("id")), job))
@@ -2805,6 +2961,7 @@ def main():
     except KeyboardInterrupt:
         print("\nBye.")
     finally:
+        MONITOR.stop_evt.set()
         for p in list(JOBS.values()):
             try:
                 p.kill()

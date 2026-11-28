@@ -341,6 +341,137 @@ const DEV = Suite({
   },
 });
 
+// ---------------------------------------------------------------- monitor
+const MON = { samples: [], total: 0, started: null, incidents: [], running: false, cfg: {}, win: 900, timer: null };
+const SERIES = [
+  { i: 1, key: "gw", name: "Router", color: "#6cb6ff" },
+  { i: 2, key: "inet", name: "Internet", color: "#3ddc97" },
+  { i: 3, key: "dns", name: "DNS", color: "#f5b74e" },
+];
+const KIND = { local: ["Router unreachable", "local network / Wi-Fi / router problem"], internet: ["Internet outage", "router OK, nothing gets past it: ISP side"], dns: ["DNS failure", "connection OK, name lookups failing"] };
+
+function pct(arr, p) { if (!arr.length) return null; const a = [...arr].sort((x, y) => x - y); return a[Math.min(a.length - 1, Math.floor(p / 100 * a.length))]; }
+function fmtDur(s) { s = Math.round(s); return s < 60 ? s + " s" : s < 3600 ? Math.floor(s / 60) + " min " + (s % 60) + " s" : Math.floor(s / 3600) + " h " + Math.floor(s % 3600 / 60) + " min"; }
+function fms(v) { return v == null ? "—" : v >= 10 ? Math.round(v) + " ms" : v.toFixed(1) + " ms"; }
+
+function monStats(samples, idx) {
+  const vals = samples.map(s => s[idx]);
+  const ok = vals.filter(v => v != null);
+  let jit = 0; for (let k = 1; k < ok.length; k++) jit += Math.abs(ok[k] - ok[k - 1]);
+  return { n: vals.length, loss: vals.length ? 100 * (vals.length - ok.length) / vals.length : 0, avg: ok.length ? ok.reduce((a, b) => a + b, 0) / ok.length : null,
+           p95: pct(ok, 95), jitter: ok.length > 1 ? jit / (ok.length - 1) : null, last: vals.length ? vals[vals.length - 1] : undefined };
+}
+
+async function monPoll() {
+  let d;
+  try { d = await api("/api/monitor/data?since=" + MON.total); } catch { return; }
+  if (d.started !== MON.started || d.total < MON.total) {   // new session: reload everything
+    MON.started = d.started; MON.samples = []; MON.total = 0;
+    d = await api("/api/monitor/data?since=0");
+  }
+  MON.samples.push(...d.samples);
+  if (MON.samples.length > 20000) MON.samples.splice(0, MON.samples.length - 20000);
+  MON.total = d.total; MON.incidents = d.incidents; MON.running = d.running; MON.cfg = d.cfg || {}; MON.stopped = d.stopped; MON.now = d.now;
+  monRender();
+  if (!MON.running && MON.timer) { clearInterval(MON.timer); MON.timer = null; }
+}
+
+function monRender() {
+  const c = MON.cfg, run = MON.running;
+  $("#mon-toggle").textContent = run ? "Stop monitoring" : "Start monitoring";
+  $("#mon-toggle").classList.toggle("primary", !run);
+  $("#mon-csv").disabled = !MON.samples.length;
+  ["#mon-target", "#mon-dns", "#mon-interval"].forEach(x => $(x).disabled = run);
+  if (run && c.target) { $("#mon-target").value = c.target; $("#mon-dns").value = c.dns_name; $("#mon-interval").value = String(c.interval); }
+  if (!MON.started) { $("#mon-status").textContent = "Not running."; $("#mon-cards").innerHTML = ""; drawChart(); return; }
+  const end = run ? MON.now : (MON.stopped || MON.now);
+  const dur = end - MON.started;
+  const outS = MON.incidents.filter(i => i.kind !== "dns").reduce((a, i) => a + (i.end - i.start + (c.interval || 2)), 0);
+  const up = dur > 0 ? Math.max(0, 100 - 100 * outS / dur) : 100;
+  $("#mon-status").innerHTML = `${run ? "● <b>Monitoring</b>" : "■ <b>Stopped</b>"} for ${fmtDur(dur)} · ${MON.total} samples every ${c.interval}s ·
+    router <b>${esc(c.gateway || "unknown")}</b>${c.gw_mode === "tcp" ? " (TCP, it ignores ping)" : ""} · target <b>${esc(c.target)}</b>${c.target_mode === "tcp" ? " (TCP)" : ""} · DNS <b>${esc(c.dns_server || "system resolver")}</b> → ${esc(c.dns_name)} ·
+    uptime <b>${up.toFixed(up < 100 ? 2 : 0)}%</b>`;
+  const win = winSamples();
+  $("#mon-cards").innerHTML = SERIES.map(sr => {
+    const st = monStats(win, sr.i);
+    const na = sr.key === "gw" && !c.gateway;
+    return `<div class="mcard" style="--c:${sr.color}"><div class="t"><span>${sr.name}</span><span>${MON.win ? "last " + (MON.win >= 3600 ? MON.win / 3600 + " h" : MON.win / 60 + " min") : "all"}</span></div>
+      <div class="now ${st.last === null ? "down" : ""}">${na ? "n/a" : st.last === null ? "DOWN" : fms(st.last)}</div>
+      <div class="st"><span>avg <b>${fms(st.avg)}</b></span><span>p95 <b>${fms(st.p95)}</b></span><span>jitter <b>${fms(st.jitter)}</b></span><span>loss <b class="${st.loss > 0 ? "k-dns" : ""}">${st.loss.toFixed(st.loss && st.loss < 1 ? 1 : 0)}%</b></span></div></div>`;
+  }).join("");
+  const inc = MON.incidents;
+  const dnsN = inc.filter(i => i.kind === "dns").length, outN = inc.length - dnsN;
+  $("#mon-inc-sum").innerHTML = !inc.length ? (MON.total ? `<span class="chip good">no drops</span>` : "") :
+    (outN ? `<span class="chip bad-red">${outN} outage${outN > 1 ? "s" : ""} · ${fmtDur(outS)} down</span>` : "") +
+    (dnsN ? `<span class="chip bad">${dnsN} DNS failure${dnsN > 1 ? "s" : ""}</span>` : "");
+  $("#mon-incidents").innerHTML = !inc.length ? `<div class="empty" style="border:0">No incidents yet.</div>` :
+    `<table><tr><th>Started</th><th>Duration</th><th>What failed</th><th>Meaning</th></tr>${[...inc].reverse().map(i =>
+      `<tr><td class="mono">${new Date(i.start * 1000).toLocaleString()}</td><td class="mono">${i.ongoing ? "ongoing · " : ""}${fmtDur(i.end - i.start + (c.interval || 2))}</td>
+       <td class="k-${i.kind}"><b>${KIND[i.kind][0]}</b></td><td class="muted">${KIND[i.kind][1]}</td></tr>`).join("")}</table>`;
+  drawChart();
+}
+
+function winSamples() {
+  if (!MON.win || !MON.samples.length) return MON.samples;
+  const t0 = MON.samples[MON.samples.length - 1][0] - MON.win;
+  let i = MON.samples.length; while (i > 0 && MON.samples[i - 1][0] >= t0) i--;
+  return MON.samples.slice(i);
+}
+
+function drawChart(canvas = $("#mon-chart"), samples = winSamples(), light = false) {
+  const dpr = window.devicePixelRatio || 1, W = canvas.clientWidth || 1000, H = +canvas.dataset.h || 280;
+  canvas.style.height = H + "px";
+  canvas.width = W * dpr; canvas.height = H * dpr;
+  const g = canvas.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const ink = light ? "#5b6878" : "#7d8a9c", grid = light ? "#e6ebf0" : "#243041";
+  const L = 52, R = 10, T = 10, B = 24, pw = W - L - R, ph = H - T - B;
+  g.font = "11px ui-monospace, Consolas, monospace"; g.fillStyle = ink;
+  if (samples.length < 2) { g.fillText(MON.running ? "Collecting samples…" : "Start monitoring to see the graph.", L + 10, T + 20); return; }
+  const tA = samples[0][0], tB = samples[samples.length - 1][0], span = Math.max(1, tB - tA);
+  const all = []; samples.forEach(s => SERIES.forEach(sr => s[sr.i] != null && all.push(s[sr.i])));
+  let ymax = Math.max(20, (pct(all, 98) || 20) * 1.3); const step = [5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000].find(x => ymax / x <= 5) || 2000; ymax = Math.ceil(ymax / step) * step;
+  const X = t => L + (t - tA) / span * pw, Y = v => T + ph - Math.min(v, ymax) / ymax * ph;
+  const dt = (MON.cfg.interval || 2);
+  samples.forEach(s => {   // outage bands
+    const bad = (MON.cfg.gateway && s[1] == null) || s[2] == null, dnsBad = !bad && s[3] == null;
+    if (bad || dnsBad) { g.fillStyle = bad ? "rgba(255,107,107,.30)" : "rgba(245,183,78,.13)"; const x = X(s[0]); g.fillRect(x - 1, T, Math.max(2, dt / span * pw), ph); }
+  });
+  g.strokeStyle = grid; g.lineWidth = 1; g.fillStyle = ink; g.textAlign = "right";
+  for (let v = 0; v <= ymax; v += step) { const y = Y(v); g.beginPath(); g.moveTo(L, y); g.lineTo(W - R, y); g.stroke(); g.fillText(v + " ms", L - 6, y + 4); }
+  g.textAlign = "center";
+  const ticks = 6; for (let k = 0; k <= ticks; k++) { const t = tA + span * k / ticks; g.textAlign = k === 0 ? "left" : k === ticks ? "right" : "center"; g.fillText(new Date(t * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: span < 600 ? "2-digit" : undefined }), X(t), H - 6); }
+  SERIES.forEach(sr => {
+    g.strokeStyle = sr.color; g.lineWidth = 1.5; g.beginPath(); let pen = false;
+    samples.forEach(s => { const v = s[sr.i]; if (v == null) { pen = false; return; } const x = X(s[0]), y = Y(v); pen ? g.lineTo(x, y) : g.moveTo(x, y); pen = true; });
+    g.stroke();
+  });
+}
+
+$("#mon-toggle").onclick = async () => {
+  const b = $("#mon-toggle"); b.disabled = true;
+  try {
+    if (MON.running) { await api("/api/monitor/stop", {}); }
+    else {
+      b.textContent = "Starting…";
+      await api("/api/monitor/start", { target: $("#mon-target").value.trim(), dns_name: $("#mon-dns").value.trim(), interval: +$("#mon-interval").value });
+      MON.samples = []; MON.total = 0; MON.started = null;
+      if (!MON.timer) MON.timer = setInterval(monPoll, 2000);
+    }
+  } catch (e) { toast(e.message); }
+  b.disabled = false;
+  await monPoll();
+};
+$$("#mon-win .sub-btn").forEach(btn => btn.onclick = () => {
+  $$("#mon-win .sub-btn").forEach(x => x.classList.toggle("active", x === btn));
+  MON.win = +btn.dataset.w; monRender();
+});
+$("#mon-csv").onclick = () => {
+  const rows = ["time,router_ms,internet_ms,dns_ms"].concat(MON.samples.map(s => [new Date(s[0] * 1000).toISOString(), s[1] ?? "", s[2] ?? "", s[3] ?? ""].join(",")));
+  download(rows.join("\n"), `netdoctor-monitor-${stamp()}.csv`, "text/csv");
+};
+window.addEventListener("resize", () => drawChart());
+$$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "monitor") { monPoll(); setTimeout(() => drawChart(), 0); } }));
+
 // ---------------------------------------------------------------- tools
 const TOOLS = {
   ping: { label: "Host", ph: "1.1.1.1 or example.com", hint: "Sends ICMP echo requests. Loss or unstable times point to a bad link.",
@@ -677,6 +808,7 @@ function renderHistory() {
     await loadInfo();
     [ALLCHECKS, FIXES] = await Promise.all([api("/api/checks"), api("/api/fixes").then(l => Object.fromEntries(l.map(f => [f.id, f])))]);
     NET.init(); DEV.init(); renderQuickFixes();
+    await monPoll(); if (MON.running && !MON.timer) MON.timer = setInterval(monPoll, 2000);
   }
   catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="note err" style="margin:16px">Can't talk to the NetDoctor backend: ${esc(e.message)}. Is it still running? Reload the page after restarting it.</div>`); return; }
   setPreset("quick");
