@@ -275,3 +275,16 @@ td.mono { font-family: var(--mono); }
 #mon-incidents table td, #mon-incidents table th { padding: 7px 14px; }
 .k-local { color: var(--fail); } .k-internet { color: var(--fail); } .k-dns { color: var(--warn); }
 @media (max-width: 960px) { .mon-cards { grid-template-columns: 1fr; } }
+
+/* speed */
+.sp-grid { display: grid; grid-template-columns: repeat(5, 1fr); gap: 10px; margin-bottom: 14px; }
+.sp-card { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r); padding: 14px 16px; }
+.sp-card .k { font-size: 12px; text-transform: uppercase; letter-spacing: .6px; color: var(--muted); font-weight: 600; }
+.sp-card .v { font-family: var(--mono); font-size: 34px; font-weight: 700; line-height: 1.2; margin-top: 4px; }
+.sp-card .u { color: var(--muted); font-size: 12px; }
+.sp-card.grade .v.A { color: var(--pass); } .sp-card.grade .v.B { color: #b5e36b; } .sp-card.grade .v.C { color: var(--warn); }
+.sp-card.grade .v.D, .sp-card.grade .v.F { color: var(--fail); }
+#sp-chart { width: 100%; height: 200px; display: block; }
+#sp-verdict { margin: 12px 0; }
+.note.ok { background: rgba(61,220,151,.07); border-color: rgba(61,220,151,.3); color: #b8f5d8; }
+@media (max-width: 960px) { .sp-grid { grid-template-columns: repeat(2, 1fr); } }

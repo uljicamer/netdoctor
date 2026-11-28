@@ -23,6 +23,14 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 
 **Diagnose:** 13 checks run in order from the adapter outward: adapter/IP (DHCP/APIPA), router, internet by IP, DNS (system resolver vs. direct query to 1.1.1.1, plus hijack detection), HTTP and captive portals, HTTPS/TLS and public IP, clock skew, latency/jitter/loss (router vs. internet, to tell Wi-Fi problems from ISP ones), path MTU (PPPoE/VPN), outbound ports, IPv6, proxy, and Wi-Fi signal. You get a plain-language verdict saying where it breaks, OS-specific fixes (click a command to copy it), and an exportable text report.
 
+**Speed:** download and upload speed, idle and busy latency, jitter, and a bufferbloat grade (A+ to F) measuring how much latency rises when the line is busy, against Cloudflare's nearest server. Past results are kept.
+
+**Network** also checks:
+- **Router security:** Telnet/FTP/SMB open on the router, UPnP, admin page over plain HTTP, and the router model.
+- **DNS privacy & hijacking:** NXDOMAIN hijacking, transparent DNS interception, DoH/DoT availability, and which resolver actually sees your lookups.
+- **VPN & leaks:** detects an active VPN (full or split tunnel, or mesh VPNs like Tailscale) and looks for DNS and IPv6 leaks.
+- **Public IP reputation:** Spamhaus, SpamCop, DroneBL, PSBL, UCEPROTECT, Feodo Tracker, and AbuseIPDB (with an API key).
+
 **Device:** checks this computer's health and security.
 - Health: system overview with pending restarts, RAM and CPU (with the top processes), disk space, disk health via SMART (wear, temperature, errors), battery wear, devices with driver problems, crashes from the last 14 days (blue screens, WHEA hardware errors, unexpected shutdowns, disk errors, app crashes) and startup programs.
 - Security: firewall, antivirus (real-time protection, definition age, detections), disk encryption (BitLocker / LUKS / FileVault), OS update age, services exposed to the network, and hardening (RDP, UAC, SMBv1, Secure Boot, Guest account, SSH config, UID-0 accounts). It also gives a security score out of 100.

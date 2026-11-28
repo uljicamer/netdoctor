@@ -16,6 +16,7 @@
   </div>
   <nav class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="diag">Network</button>
+    <button class="tab-btn" data-tab="speed">Speed</button>
     <button class="tab-btn" data-tab="device">Device</button>
     <button class="tab-btn" data-tab="monitor">Monitor</button>
     <button class="tab-btn" data-tab="tools">Tools</button>
@@ -41,6 +42,31 @@
     <div id="verdict" class="verdict hidden"></div>
     <div id="facts" class="facts hidden"></div>
     <div id="checks" class="checks"></div>
+  </section>
+
+  <!-- ============================ SPEED ============================ -->
+  <section id="tab-speed" class="tab">
+    <div class="hero">
+      <div>
+        <h1>Speed test</h1>
+        <p class="muted">Download, upload and latency to Cloudflare's nearest server, plus <b>bufferbloat</b>: how much latency rises when the line is busy. That rise is why calls and games lag while someone downloads. Takes about 25 seconds and uses roughly 100–1000 MB depending on your speed.</p>
+      </div>
+      <div class="hero-actions"><button id="sp-stop" class="btn" disabled>Stop</button><button id="sp-run" class="btn primary">Start speed test</button></div>
+    </div>
+    <div class="sp-grid">
+      <div class="sp-card"><div class="k">Download</div><div class="v" id="sp-down">—</div><div class="u">Mbps</div></div>
+      <div class="sp-card"><div class="k">Upload</div><div class="v" id="sp-up">—</div><div class="u">Mbps</div></div>
+      <div class="sp-card"><div class="k">Latency (idle)</div><div class="v" id="sp-idle">—</div><div class="u" id="sp-jit">ms</div></div>
+      <div class="sp-card"><div class="k">Latency (busy)</div><div class="v" id="sp-loaded">—</div><div class="u">ms, worst of down/up</div></div>
+      <div class="sp-card grade"><div class="k">Bufferbloat</div><div class="v" id="sp-grade">—</div><div class="u" id="sp-bloat">grade</div></div>
+    </div>
+    <div class="panel chart-panel">
+      <div class="chart-head"><div class="legend" id="sp-phase">Ready.</div><div class="muted small" id="sp-meta"></div></div>
+      <canvas id="sp-chart" data-h="200"></canvas>
+    </div>
+    <div id="sp-verdict" class="notes"></div>
+    <div class="group-head"><h3>Previous results</h3></div>
+    <div id="sp-history" class="panel"><div class="empty" style="border:0">No tests yet.</div></div>
   </section>
 
   <!-- ============================ DEVICE ============================ -->

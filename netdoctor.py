@@ -27,6 +27,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 import webbrowser
@@ -883,6 +884,433 @@ def chk_wifi():
     if signal >= 35:
         return R("warn", "Connected to \"%s\" with fair signal (%d%%)." % (ssid, signal), raw, fixes("wifi_signal"), data)
     return R("fail", "Connected to \"%s\" with weak signal (%d%%)." % (ssid, signal), raw, fixes("wifi_signal"), data)
+
+
+# ---------------------------------------------------------------- network: router, DNS privacy, VPN, reputation
+
+FIXES.update({
+    "router": {"all": ["Log into the router (usually http://%s) and change the admin password from the default to a long unique one.",
+                       "Update the router firmware (System / Administration / Firmware update).",
+                       "Turn off UPnP unless you need it (some games and consoles do); otherwise any program on your network can open ports to the internet.",
+                       "Disable Telnet, FTP and SMB/USB sharing if you don't use them; disable WPS and remote (WAN) management.",
+                       "Use WPA2-AES or WPA3 for Wi-Fi, never WEP/WPA-TKIP."]},
+    "dns_privacy": {"all": ["Use a resolver that doesn't hijack lookups, e.g. 1.1.1.1 (Cloudflare) or 9.9.9.9 (Quad9). There's a one-click fix for this."],
+                    "win": ["Turn on DNS over HTTPS (Windows 11): Settings > Network & internet > (adapter) > DNS server assignment > Edit > Manual, set 1.1.1.1 and DNS over HTTPS: On.",
+                            "Browsers: Chrome/Edge > Settings > Privacy > Use secure DNS; Firefox > Settings > Privacy > DNS over HTTPS."],
+                    "linux": ["systemd-resolved: set `DNS=1.1.1.1#cloudflare-dns.com` and `DNSOverTLS=yes` in /etc/systemd/resolved.conf, then `sudo systemctl restart systemd-resolved`"],
+                    "mac": ["Install a DoH profile (e.g. from 1.1.1.1 / NextDNS) or use the browser's secure DNS setting."]},
+    "vpn_leaks": {"all": ["In the VPN app, turn on DNS leak protection / 'use VPN DNS only' and the kill switch.",
+                          "If the VPN doesn't support IPv6, disable IPv6 on this adapter (or enable the app's IPv6 leak protection).",
+                          "Confirm on https://ipleak.net or https://dnsleaktest.com (extended test) with the VPN connected."]},
+    "ip_reputation": {"all": ["Being on a botnet/exploit list means a device on your network (or the previous holder of this IP) sent malicious traffic.",
+                              "Scan every PC (Defender full scan / Malwarebytes), update or reset IoT devices (cameras, smart plugs, TV boxes) and change their default passwords.",
+                              "Restarting the router often gets you a new public IP if your ISP uses dynamic addresses.",
+                              "Check and request removal: https://check.spamhaus.org. If your ISP shares IPs (CGNAT), contact the ISP."]},
+})
+
+
+def ssdp_discover(timeout=2.5):
+    msg = b'M-SEARCH * HTTP/1.1\r\nHOST: 239.255.255.250:1900\r\nMAN: "ssdp:discover"\r\nMX: 2\r\nST: ssdp:all\r\n\r\n'
+    found = {}
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+    try:
+        s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_TTL, 2)
+        ip = primary_ip()
+        if ip:
+            try:
+                s.setsockopt(socket.IPPROTO_IP, socket.IP_MULTICAST_IF, socket.inet_aton(ip))
+            except OSError:
+                pass
+        s.bind(("", 0))
+        s.settimeout(0.3)
+        for _ in range(2):
+            s.sendto(msg, ("239.255.255.250", 1900))
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                data, addr = s.recvfrom(4096)
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            hdr = {}
+            for line in decode(data).split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdr[k.strip().upper()] = v.strip()
+            found.setdefault(addr[0], []).append(hdr)
+    except OSError:
+        pass
+    finally:
+        s.close()
+    return found
+
+
+def upnp_desc(url):
+    try:
+        t = decode(http_get(url, timeout=3, proxy=False)["body"])
+        g = lambda tag: (re.search(r"<%s>([^<]+)</%s>" % (tag, tag), t) or [None, None])[1]
+        return {k: g(k) for k in ("friendlyName", "manufacturer", "modelName", "modelNumber")}
+    except Exception:
+        return {}
+
+
+def router_http(gw):
+    out = {}
+    host = "[%s]" % gw if ":" in gw else gw
+    for scheme in ("http", "https"):
+        try:
+            opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), urllib.request.HTTPSHandler(context=ssl._create_unverified_context()))
+            req = urllib.request.Request("%s://%s/" % (scheme, host), headers={"User-Agent": "Mozilla/5.0 NetDoctor"})
+            with opener.open(req, timeout=4) as r:
+                body = decode(r.read(30000))
+                t = re.search(r"<title[^>]*>([^<]{1,120})</title>", body, re.I)
+                out[scheme] = {"status": r.status, "server": r.headers.get("Server"), "url": r.geturl(), "title": t.group(1).strip() if t else None}
+        except urllib.error.HTTPError as e:
+            out[scheme] = {"status": e.code, "server": e.headers.get("Server") if e.headers else None,
+                           "auth": e.headers.get("WWW-Authenticate") if e.headers else None}
+        except Exception as e:
+            out[scheme] = {"error": err_reason(e)}
+    return out
+
+
+ROUTER_PORTS = [(21, "FTP"), (22, "SSH"), (23, "Telnet"), (53, "DNS"), (80, "HTTP admin"), (443, "HTTPS admin"), (445, "SMB file sharing"),
+                (7547, "TR-069"), (8080, "HTTP alt"), (8291, "MikroTik Winbox"), (8443, "HTTPS alt")]
+
+
+@check("router", "Router security", "Risky services on the router (Telnet/FTP/SMB), UPnP, admin page and model.")
+def chk_router():
+    ctx_base()
+    gw = CTX.get("gateway")
+    if not gw:
+        return R("skip", "No router found.")
+    ports, ssdp, web = par(lambda: par(*[(lambda p=p: (p, tcp_connect(gw, p, 1.2)[0])) for p, _ in ROUTER_PORTS]),
+                           lambda: ssdp_discover(2.5), lambda: router_http(gw))
+    openp = {p for p, st in ports if st == "open"}
+    gw_ssdp = ssdp.get(gw, [])
+    igd = any(re.search(r"InternetGatewayDevice|WANIPConnection|WANPPPConnection", h.get("ST", "") + " " + h.get("USN", ""), re.I) for h in gw_ssdp)
+    loc = next((h.get("LOCATION") for h in gw_ssdp if h.get("LOCATION")), None)
+    desc = upnp_desc(loc) if loc else {}
+    model = " ".join(x for x in (desc.get("manufacturer"), desc.get("modelName"), desc.get("modelNumber")) if x) or desc.get("friendlyName")
+    title = (web.get("https") or {}).get("title") or (web.get("http") or {}).get("title")
+    bad, meh, good = [], [], []
+    if 23 in openp:
+        bad.append("Telnet is open (unencrypted remote login, a classic botnet entry point)")
+    if 21 in openp:
+        meh.append("FTP is open on the router")
+    if 445 in openp:
+        meh.append("router shares files over SMB")
+    if 8291 in openp:
+        meh.append("MikroTik Winbox is reachable")
+    if gw_ssdp:
+        meh.append("UPnP is on, so any program on the network can open ports to the internet" if igd else "router answers UPnP discovery")
+    else:
+        good.append("UPnP off")
+    http_ok = "status" in (web.get("http") or {})
+    https_ok = "status" in (web.get("https") or {})
+    if http_ok and not https_ok:
+        meh.append("admin page is only served over plain HTTP")
+    lines = ["Router: %s%s" % (gw, " (%s)" % model if model else ""), "Admin page title: %s" % (title or "?"), ""]
+    lines += ["%5d %-18s %s" % (p, n, dict(ports)[p]) for p, n in ROUTER_PORTS]
+    lines += ["", "Web: " + json.dumps(web)]
+    lines += ["", "UPnP/SSDP devices on the network: %d" % len(ssdp)] + [
+        "  %-15s %s" % (ip, (hs[0].get("SERVER") or hs[0].get("ST") or "")[:100]) for ip, hs in sorted(ssdp.items())]
+    data = {"model": model or title}
+    who = model or title or gw
+    fx = [f.replace("%s", gw) for f in fixes("router")]
+    if bad:
+        return R("fail", "%s: %s." % (who, "; ".join(bad + meh)), "\n".join(lines), fx, data)
+    if meh:
+        return R("warn", "%s: %s." % (who, "; ".join(meh)), "\n".join(lines), fx, data)
+    return R("pass", "%s: no risky services found, UPnP off." % who, "\n".join(lines), data=data)
+
+
+KNOWN_RESOLVERS = {"1.1.1.1": "Cloudflare", "1.0.0.1": "Cloudflare", "8.8.8.8": "Google", "8.8.4.4": "Google", "9.9.9.9": "Quad9",
+                   "149.112.112.112": "Quad9", "208.67.222.222": "OpenDNS", "208.67.220.220": "OpenDNS", "94.140.14.14": "AdGuard", "94.140.15.15": "AdGuard"}
+
+
+def _whoami(server=None):
+    """IP of the resolver that actually queries the internet for you (Akamai whoami)."""
+    try:
+        if server:
+            return (dns_query(server, "whoami.akamai.net", timeout=3)["ips"] or [None])[0]
+        ips, err, ms = resolve("whoami.akamai.net", 4)
+        v4 = [i for i in ips or [] if ":" not in i]
+        return v4[0] if v4 else None
+    except Exception:
+        return None
+
+
+@check("dnsprivacy", "DNS privacy & hijacking", "NXDOMAIN hijacking, DNS interception, encrypted-DNS availability, who sees your lookups.")
+def chk_dnsprivacy():
+    if CTX.get("dns_ok") is False:
+        return R("skip", "Skipped: DNS isn't working.")
+    rnd = "nd-%s.com" % secrets.token_hex(10)
+
+    def direct_nx():
+        try:
+            return dns_query("1.1.1.1", rnd, 3)["ips"]
+        except Exception:
+            return None
+
+    def doh():
+        try:
+            st, j = jreq("https://cloudflare-dns.com/dns-query?name=example.com&type=A", headers={"Accept": "application/dns-json"}, timeout=5)
+            return st == 200 and isinstance(j, dict) and bool(j.get("Answer"))
+        except Exception:
+            return False
+
+    def dot():
+        try:
+            with socket.create_connection(("1.1.1.1", 853), timeout=4) as s:
+                with ssl.create_default_context().wrap_socket(s, server_hostname="cloudflare-dns.com"):
+                    return True
+        except Exception:
+            return False
+
+    sys_nx, d_nx, doh_ok, dot_ok, eg_sys, eg_cf = par(lambda: resolve(rnd, 4)[0], direct_nx, doh, dot, _whoami, lambda: _whoami("1.1.1.1"))
+    servers = dns_servers()
+    eg_name = rdns(eg_sys) if eg_sys else None
+    probs = []
+    if sys_nx:
+        probs.append("your DNS answers non-existent domains with %s (NXDOMAIN hijacking, usually ISP ad/search redirects)" % ", ".join(sys_nx[:2]))
+    if d_nx:
+        probs.append("queries to 1.1.1.1 return fake answers, so something on the network intercepts DNS")
+    elif eg_cf and not in_cloudflare(eg_cf):
+        probs.append("queries addressed to 1.1.1.1 are answered by %s instead, which means transparent DNS interception (ISP/router/firewall)" % eg_cf)
+    enc = None
+    if IS_LINUX and shutil.which("resolvectl"):
+        st = run(["resolvectl", "status"])[1]
+        enc = "+DNSOverTLS" in st
+    lines = ["Configured DNS servers: %s" % (", ".join("%s%s" % (s, " (%s)" % KNOWN_RESOLVERS[s] if s in KNOWN_RESOLVERS else "") for s in servers) or "?"),
+             "Your lookups reach the internet via: %s%s" % (eg_sys or "?", " (%s)" % eg_name if eg_name else ""),
+             "Lookup of random non-existent domain %s: %s" % (rnd, ", ".join(sys_nx) if sys_nx else "NXDOMAIN (correct)"),
+             "Same lookup sent directly to 1.1.1.1: %s" % (", ".join(d_nx) if d_nx else "NXDOMAIN (correct)" if d_nx is not None else "no answer (port 53 to 1.1.1.1 blocked?)"),
+             "1.1.1.1 resolver egress: %s%s" % (eg_cf or "?", " (Cloudflare, genuine)" if eg_cf and in_cloudflare(eg_cf) else ""),
+             "DNS over HTTPS (DoH) reachable: %s" % ("yes" if doh_ok else "no"),
+             "DNS over TLS (DoT, port 853) reachable: %s" % ("yes" if dot_ok else "no")]
+    if enc is not None:
+        lines.append("systemd-resolved using DNS over TLS: %s" % ("yes" if enc else "no"))
+    data = {"resolver_egress": eg_sys}
+    if probs:
+        msg = "; ".join(probs)
+        return R("warn", msg[0].upper() + msg[1:] + ".", "\n".join(lines), fixes("dns_privacy"), data)
+    encs = ", ".join(x for x, ok in (("DoH", doh_ok), ("DoT", dot_ok)) if ok) or "none"
+    return R("pass", "No hijacking or interception. Lookups go out via %s%s. Encrypted DNS available: %s." % (
+        eg_sys or "?", " (%s)" % eg_name if eg_name else "", encs), "\n".join(lines), fixes("dns_privacy") if not enc and (doh_ok or dot_ok) and IS_LINUX else None, data)
+
+
+VPN_RE = re.compile(r"(^|[^a-z])(tun\d*|tap|wg\d*|ppp\d*|utun|ipsec|nordlynx|proton|mullvad|tailscale|zerotier|zt[0-9a-z]+|wireguard|openvpn|wintun|"
+                    r"anyconnect|fortinet|forticlient|globalprotect|pangp|juniper|pulse secure|expressvpn|surfshark|cyberghost|windscribe|"
+                    r"private internet access|vpn)", re.I)
+MESH_RE = re.compile(r"tailscale|zerotier|^zt|hamachi|netbird", re.I)
+
+
+def vpn_ifaces():
+    if IS_WIN:
+        j, _ = ps(r'''@(Get-NetAdapter | Where-Object { $_.Status -eq 'Up' } | ForEach-Object { [pscustomobject]@{name="$($_.Name)"; desc="$($_.InterfaceDescription)"} }) | ConvertTo-Json -Compress''')
+        return [(a["name"], a["desc"]) for a in aslist(j) if VPN_RE.search(a["name"] + " " + a["desc"])
+                and not re.search(r"Hyper-V|VMware|VirtualBox|Loopback|Bluetooth", a["desc"], re.I)]
+    if IS_LINUX:
+        out = []
+        for n in (os.listdir("/sys/class/net") if os.path.isdir("/sys/class/net") else []):
+            if VPN_RE.search(n) and rd("/sys/class/net/%s/operstate" % n) in ("up", "unknown"):
+                out.append((n, ""))
+        return out
+    out = []
+    for blk in re.split(r"\n(?=\S)", run(["ifconfig"])[1]):
+        m = re.match(r"(\w+):", blk)
+        if m and re.match(r"(utun|ppp|ipsec|tun|tap|wg)", m.group(1)) and re.search(r"\binet \d", blk):
+            out.append((m.group(1), ""))
+    return out
+
+
+def iface_for_ip(ip):
+    try:
+        if IS_LINUX:
+            want = ipaddress.ip_address(ip).exploded.replace(":", "")
+            for line in rd("/proc/net/if_inet6").splitlines():
+                p = line.split()
+                if p and p[0] == want:
+                    return p[-1]
+        elif IS_WIN:
+            j, _ = ps("(Get-NetIPAddress -IPAddress %s).InterfaceAlias | ConvertTo-Json -Compress" % psq(ip))
+            return j if isinstance(j, str) else (aslist(j) or [None])[0]
+        else:
+            for blk in re.split(r"\n(?=\S)", run(["ifconfig"])[1]):
+                if re.search(r"inet6 %s(%%|\s)" % re.escape(ip), blk):
+                    return blk.split(":")[0]
+    except Exception:
+        pass
+    return None
+
+
+def v6_source():
+    """The IPv6 address this machine would use to reach the internet (None if no IPv6 route)."""
+    try:
+        s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+        try:
+            s.connect(("2606:4700:4700::1111", 53))
+            return s.getsockname()[0]
+        finally:
+            s.close()
+    except OSError:
+        return None
+
+
+def _same_net(a, b, bits=16):
+    try:
+        return ipaddress.ip_network("%s/%d" % (a, bits), strict=False) == ipaddress.ip_network("%s/%d" % (b, bits), strict=False)
+    except ValueError:
+        return False
+
+
+@check("vpn", "VPN & leaks", "Is a VPN active, and do DNS or IPv6 traffic leak around it?")
+def chk_vpn():
+    ctx_base()
+    vp = vpn_ifaces()
+    if not vp:
+        return R("info", "No VPN connected.")
+    default_if = _win_alias() if IS_WIN else CTX.get("iface")
+    names = ", ".join(n + (" (%s)" % d if d and d != n else "") for n, d in vp)
+    full = any(n == default_if for n, _ in vp)
+    kv = trace_info()
+    pub, loc = kv.get("ip"), kv.get("loc")
+    if not full:
+        if all(MESH_RE.search(n + " " + d) for n, d in vp):
+            return R("info", "Mesh VPN connected (%s). It only carries traffic to your own devices; internet traffic goes out directly." % names)
+        return R("info", "VPN interface up (%s), but internet traffic doesn't go through it (split tunnel). Public IP %s (%s)." % (names, pub or "?", loc or "?"))
+    eg = _whoami()
+    eg_name = rdns(eg) if eg else None
+    leaks, lines = [], ["VPN interfaces: %s" % names, "Default route via: %s" % default_if, "Public IP: %s (%s)" % (pub or "?", loc or "?"),
+                        "DNS lookups exit via: %s%s" % (eg or "?", " (%s)" % eg_name if eg_name else "")]
+    if eg and pub and not _same_net(eg, pub) and not in_cloudflare(eg) and not re.search(
+            r"google|cloudflare|quad9|opendns|nextdns|adguard|mullvad|proton|nord|express|surfshark|privateinternetaccess|windscribe|cyberghost|ipvanish|vpn",
+            eg_name or "", re.I):
+        leaks.append("DNS lookups exit via %s%s, outside your VPN's network (possible DNS leak)" % (eg, " (%s)" % eg_name if eg_name else ""))
+    v6 = v6_source()
+    if v6 and not v6.startswith("fe80") and tcp_connect("2606:4700:4700::1111", 443, 3, socket.AF_INET6)[0] == "open":
+        ifn = iface_for_ip(v6.split("%")[0])
+        lines.append("IPv6 works via %s (%s)" % (ifn or "?", v6))
+        if ifn and not any(ifn == n for n, _ in vp):
+            leaks.append("IPv6 traffic goes out via %s, bypassing the VPN (IPv6 leak)" % ifn)
+    else:
+        lines.append("IPv6: not reachable (no IPv6 leak possible)")
+    if leaks:
+        return R("warn", "; ".join(leaks) + ".", "\n".join(lines), fixes("vpn_leaks"), {"public_ip": pub})
+    return R("pass", "All traffic goes through the VPN (%s). Public IP %s (%s), no DNS or IPv6 leaks found." % (default_if, pub or "?", loc or "?"),
+             "\n".join(lines), data={"public_ip": pub})
+
+
+DNSBLS = [("zen.spamhaus.org", "Spamhaus ZEN"), ("bl.spamcop.net", "SpamCop"), ("dnsbl.dronebl.org", "DroneBL (botnets)"),
+          ("psbl.surriel.com", "PSBL"), ("dnsbl-1.uceprotect.net", "UCEPROTECT L1")]
+
+
+def dnsbl_lookup(ip, zone):
+    ips, err, ms = resolve("%s.%s" % (".".join(reversed(ip.split("."))), zone), 4)
+    return [i for i in (ips or []) if i.startswith("127.")]
+
+
+def spamhaus_meaning(code):
+    if code.startswith("127.255.255."):
+        return "error", "Spamhaus refused the query (it blocks lookups via public DNS like 1.1.1.1/8.8.8.8), so the result is unknown"
+    last = int(code.split(".")[-1])
+    if last in (2, 3, 9):
+        return "bad", "SBL: spam source / hijacked range"
+    if 4 <= last <= 7:
+        return "bad", "XBL: an infected or exploited device was seen on this IP (botnet activity)"
+    if last in (10, 11):
+        return "ok", "PBL: residential/dynamic IP range (normal for home internet)"
+    return "bad", "listed (%s)" % code
+
+
+def feodo_set():
+    c = jload("feodo-cache.json")
+    if c and time.time() - c.get("ts", 0) < 6 * 3600:
+        return set(c["ips"])
+    txt = fetch_text("https://feodotracker.abuse.ch/downloads/ipblocklist.txt", 10)
+    ips = [l.strip() for l in txt.splitlines() if l.strip() and not l.startswith("#")]
+    jsave("feodo-cache.json", {"ts": time.time(), "ips": ips})
+    return set(ips)
+
+
+def abuseipdb_check(ip):
+    key = cfg_get("abuseipdb")
+    if not key:
+        return None
+    st, j = jreq("https://api.abuseipdb.com/api/v2/check?" + urllib.parse.urlencode({"ipAddress": ip, "maxAgeInDays": 90}), headers={"Key": key})
+    if st == 200 and isinstance(j, dict):
+        return j.get("data") or {}
+    return {"error": "HTTP %s: %s" % (st, (j.get("errors") or [{}])[0].get("detail") if isinstance(j, dict) else str(j)[:100])}
+
+
+def _safe(fn):
+    try:
+        return fn()
+    except Exception as e:
+        return {"error": str(e)}
+
+
+@check("ipreputation", "Public IP reputation", "Is your internet IP on spam/botnet blocklists?")
+def chk_ipreputation():
+    if CTX.get("internet") is False or CTX.get("dns_ok") is False:
+        return R("skip", "Skipped: no internet or DNS.")
+    ip = public_ip()
+    if not ip:
+        return R("skip", "Couldn't determine your public IP.")
+    if ":" in ip:
+        return R("info", "Your public IP is IPv6 (%s); blocklist checks here are IPv4-only." % ip)
+    res = par(*[(lambda z=z: ("bl", z, dnsbl_lookup(ip, z[0]))) for z in DNSBLS],
+              lambda: ("feodo", None, _safe(feodo_set)), lambda: ("abuseipdb", None, _safe(lambda: abuseipdb_check(ip))))
+    bad, sev, notes, lines = [], "pass", [], ["Public IP: %s" % ip, ""]
+    for kind, z, v in res:
+        if kind == "bl":
+            zone, label = z
+            if not v:
+                lines.append("%-22s not listed" % label)
+                continue
+            if zone == "zen.spamhaus.org":
+                for code in v:
+                    k, msg = spamhaus_meaning(code)
+                    lines.append("%-22s %s (%s)" % (label, msg, code))
+                    if k == "bad":
+                        bad.append("Spamhaus " + msg.split(":")[0])
+                        sev = "fail" if "XBL" in msg else "warn"
+                    elif k == "ok":
+                        notes.append("on the Spamhaus PBL, which is normal for home connections")
+                    else:
+                        notes.append("Spamhaus result unknown (it refuses public DNS resolvers)")
+            else:
+                lines.append("%-22s LISTED (%s)" % (label, ", ".join(v)))
+                bad.append(label)
+                if sev == "pass":
+                    sev = "warn"
+        elif kind == "feodo":
+            if not isinstance(v, set):
+                lines.append("%-22s unavailable (%s)" % ("Feodo Tracker", (v or {}).get("error", "no data")))
+            elif ip in v:
+                lines.append("%-22s LISTED as botnet C2 server" % "Feodo Tracker")
+                bad.append("Feodo Tracker (botnet C2)")
+                sev = "fail"
+            else:
+                lines.append("%-22s not listed" % "Feodo Tracker")
+        elif kind == "abuseipdb":
+            if v is None:
+                lines.append("%-22s no API key (add one in the Intel tab for abuse reports)" % "AbuseIPDB")
+            elif v.get("error"):
+                lines.append("%-22s %s" % ("AbuseIPDB", v["error"]))
+            else:
+                sc = v.get("abuseConfidenceScore", 0)
+                lines.append("%-22s confidence %s%%, %s reports, ISP %s, usage %s" % ("AbuseIPDB", sc, v.get("totalReports"), v.get("isp"), v.get("usageType")))
+                if sc >= 25:
+                    bad.append("AbuseIPDB %s%%" % sc)
+                    sev = "fail" if sc >= 75 else ("warn" if sev == "pass" else sev)
+    raw = "\n".join(lines)
+    data = {"ip": ip}
+    if bad:
+        return R(sev, "Public IP %s is listed: %s." % (ip, ", ".join(bad)) + (" If your ISP shares IPs between customers, another customer may be the cause." if sev != "fail" else ""),
+                 raw, fixes("ip_reputation"), data)
+    return R("pass", "Public IP %s isn't on any spam or botnet blocklist%s." % (ip, (" (" + "; ".join(dict.fromkeys(notes)) + ")") if notes else ""), raw, data=data)
 
 
 # =========================================================================== DEVICE: health + security
@@ -2388,6 +2816,319 @@ class Monitor:
 MONITOR = Monitor()
 
 
+# --------------------------------------------------------------------------- storage & web helpers
+
+_DATA_DIR = None
+
+
+def data_dir():
+    """Writable folder for settings/history: next to the program (portable/USB), else ~/.netdoctor."""
+    global _DATA_DIR
+    if _DATA_DIR:
+        return _DATA_DIR
+    for d in (os.path.join(APP_DIR, "netdoctor-data"), os.path.join(os.path.expanduser("~"), ".netdoctor"),
+              os.path.join(tempfile.gettempdir(), "netdoctor-data")):
+        try:
+            os.makedirs(d, exist_ok=True)
+            t = os.path.join(d, ".write-test")
+            open(t, "w").close()
+            os.remove(t)
+            _DATA_DIR = d
+            return d
+        except OSError:
+            continue
+    raise OSError("No writable folder for NetDoctor data")
+
+
+DATA_LOCK = threading.Lock()
+
+
+def jload(name, default=None):
+    try:
+        with open(os.path.join(data_dir(), name), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def jsave(name, obj):
+    p = os.path.join(data_dir(), name)
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with DATA_LOCK:
+        tmp = p + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(obj, f)
+        os.replace(tmp, p)
+
+
+def cfg_get(k):
+    return (jload("config.json", {}) or {}).get(k)
+
+
+def cfg_set(k, v):
+    c = jload("config.json", {}) or {}
+    if v:
+        c[k] = v
+    else:
+        c.pop(k, None)
+    jsave("config.json", c)
+
+
+def jreq(url, method="GET", headers=None, data=None, form=None, timeout=15):
+    """HTTP request returning (status, parsed JSON or text)."""
+    h = {"User-Agent": "NetDoctor/" + VERSION, "Accept": "application/json"}
+    h.update(headers or {})
+    body = None
+    if form is not None:
+        body = urllib.parse.urlencode(form).encode()
+        h["Content-Type"] = "application/x-www-form-urlencoded"
+    elif data is not None:
+        body = json.dumps(data).encode()
+        h["Content-Type"] = "application/json"
+    req = urllib.request.Request(url, data=body, method=method, headers=h)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw, status = r.read(5_000_000), r.status
+    except urllib.error.HTTPError as e:
+        raw, status = (e.read() or b""), e.code
+    txt = raw.decode("utf-8", "replace")
+    try:
+        return status, json.loads(txt)
+    except ValueError:
+        return status, txt
+
+
+def fetch_text(url, timeout=12, limit=5_000_000):
+    req = urllib.request.Request(url, headers={"User-Agent": "NetDoctor/" + VERSION})
+    with urllib.request.urlopen(req, timeout=timeout) as r:
+        return r.read(limit).decode("utf-8", "replace")
+
+
+def trace_info():
+    """Public IP / country / Cloudflare colo via cdn-cgi/trace (cached per run)."""
+    if CTX.get("trace"):
+        return CTX["trace"]
+    try:
+        kv = dict(l.split("=", 1) for l in fetch_text("https://www.cloudflare.com/cdn-cgi/trace", 6).splitlines() if "=" in l)
+    except Exception:
+        kv = {}
+    CTX["trace"] = kv
+    if kv.get("ip"):
+        CTX["public_ip"] = kv["ip"]
+    return kv
+
+
+def public_ip():
+    return CTX.get("public_ip") or trace_info().get("ip")
+
+
+def rdns(ip, timeout=2):
+    box = {}
+
+    def w():
+        try:
+            box["n"] = socket.gethostbyaddr(ip)[0]
+        except Exception:
+            pass
+
+    t = threading.Thread(target=w, daemon=True)
+    t.start()
+    t.join(timeout)
+    return box.get("n")
+
+
+CLOUDFLARE_NETS = [ipaddress.ip_network(n) for n in (
+    "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
+    "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22")]
+
+
+def in_cloudflare(ip):
+    try:
+        a = ipaddress.ip_address(ip)
+        return any(a in n for n in CLOUDFLARE_NETS)
+    except ValueError:
+        return False
+
+
+# --------------------------------------------------------------------------- speed test (Cloudflare)
+
+SPEED_HOST = "speed.cloudflare.com"
+_UP_BLOCK = os.urandom(65536)
+
+
+def _speed_meta():
+    try:
+        st, j = jreq("https://speed.cloudflare.com/meta", timeout=6)
+        if st == 200 and isinstance(j, dict) and j.get("clientIp"):
+            return {"isp": j.get("asOrganization"), "ip": j.get("clientIp"), "colo": j.get("colo"),
+                    "city": j.get("city"), "country": j.get("country")}
+    except Exception:
+        pass
+    kv = trace_info()
+    return {"ip": kv.get("ip"), "colo": kv.get("colo"), "country": kv.get("loc")}
+
+
+def _lat_sampler(stop, out):
+    while not stop.is_set():
+        st, ms = tcp_connect("1.1.1.1", 443, 2)
+        if ms is not None and st in ("open", "closed"):
+            out.append(ms)
+        stop.wait(0.25)
+
+
+def _dl_worker(stop, counter, lock, errors):
+    import http.client
+    conn = None
+    while not stop.is_set():
+        try:
+            if conn is None:
+                conn = http.client.HTTPSConnection(SPEED_HOST, timeout=10)
+            conn.request("GET", "/__down?bytes=25000000", headers={"User-Agent": "NetDoctor/" + VERSION})
+            r = conn.getresponse()
+            if r.status != 200:
+                errors.append("download HTTP %d" % r.status)
+                r.read()
+                stop.wait(1)
+                continue
+            while not stop.is_set():
+                b = r.read(65536)
+                if not b:
+                    break
+                with lock:
+                    counter[0] += len(b)
+        except Exception as e:
+            errors.append(str(e))
+            conn = None
+            stop.wait(0.5)
+    try:
+        if conn:
+            conn.close()
+    except Exception:
+        pass
+
+
+def _ul_worker(stop, counter, lock, errors):
+    import http.client
+    size = 10_000_000
+    while not stop.is_set():
+        conn = None
+        try:
+            conn = http.client.HTTPSConnection(SPEED_HOST, timeout=15)
+            conn.putrequest("POST", "/__up")
+            conn.putheader("Content-Type", "application/octet-stream")
+            conn.putheader("Content-Length", str(size))
+            conn.putheader("User-Agent", "NetDoctor/" + VERSION)
+            conn.endheaders()
+            sent = 0
+            while sent < size and not stop.is_set():
+                n = min(65536, size - sent)
+                conn.send(_UP_BLOCK[:n])
+                sent += n
+                with lock:
+                    counter[0] += n
+            if not stop.is_set():
+                conn.getresponse().read()
+        except Exception as e:
+            errors.append(str(e))
+            stop.wait(0.5)
+        finally:
+            try:
+                if conn:
+                    conn.close()
+            except Exception:
+                pass
+
+
+def _speed_phase(kind, seconds, streams, job):
+    stop, lock, counter, errors, lat = threading.Event(), threading.Lock(), [0], [], []
+    worker = _dl_worker if kind == "download" else _ul_worker
+    ths = [threading.Thread(target=worker, args=(stop, counter, lock, errors), daemon=True) for _ in range(streams)]
+    lt = threading.Thread(target=_lat_sampler, args=(stop, lat), daemon=True)
+    t0 = time.time()
+    for t in ths:
+        t.start()
+    lt.start()
+    hist = []
+    try:
+        while time.time() - t0 < seconds and job not in STOPPED:
+            time.sleep(0.5)
+            now = time.time()
+            with lock:
+                b = counter[0]
+            hist.append((now, b))
+            old = next((h for h in hist if h[0] >= now - 2.0), hist[0])
+            mbps = (b - old[1]) * 8 / 1e6 / (now - old[0]) if now > old[0] and old is not hist[-1] else 0
+            yield {"type": "sample", "phase": kind, "mbps": round(mbps, 1), "t": round(now - t0, 1),
+                   "lat": round(lat[-1], 1) if lat else None}
+    finally:
+        stop.set()
+    mbps = 0.0
+    if len(hist) >= 4:
+        i = max(1, len(hist) // 4)
+        (ta, ba), (tb, bb) = hist[i], hist[-1]
+        mbps = (bb - ba) * 8 / 1e6 / max(0.001, tb - ta)
+    for t in ths:
+        t.join(1)
+    return mbps, lat, errors
+
+
+def _median(a):
+    a = sorted(x for x in a if x is not None)
+    return a[len(a) // 2] if a else None
+
+
+def bloat_grade(increase):
+    if increase is None:
+        return "?"
+    for lim, g in ((5, "A+"), (30, "A"), (60, "B"), (200, "C"), (400, "D")):
+        if increase < lim:
+            return g
+    return "F"
+
+
+def speed_events(job):
+    yield {"type": "start", "job": job, "cmd": "Speed test (Cloudflare)"}
+    meta = _speed_meta()
+    yield {"type": "meta", **meta}
+    yield {"type": "phase", "phase": "latency"}
+    idle = []
+    for _ in range(12):
+        if job in STOPPED:
+            break
+        st, ms = tcp_connect("1.1.1.1", 443, 2)
+        ok = ms is not None and st in ("open", "closed")
+        if ok:
+            idle.append(ms)
+        yield {"type": "sample", "phase": "latency", "ms": round(ms, 1) if ok else None}
+        time.sleep(0.15)
+    if not idle:
+        yield {"type": "error", "error": "Can't reach the test server (Cloudflare). Check your internet connection."}
+        yield {"type": "end", "code": 1}
+        return
+    yield {"type": "phase", "phase": "download"}
+    down, lat_d, err_d = yield from _speed_phase("download", 10, 6, job)
+    up, lat_u, err_u = 0.0, [], []
+    if job not in STOPPED:
+        yield {"type": "phase", "phase": "upload"}
+        up, lat_u, err_u = yield from _speed_phase("upload", 10, 4, job)
+    idle_med = _median(idle)
+    jitter = sum(abs(a - b) for a, b in zip(idle, idle[1:])) / (len(idle) - 1) if len(idle) > 1 else 0
+    ld, lu = _median(lat_d), _median(lat_u)
+    worst = max([x for x in (ld, lu) if x is not None], default=None)
+    inc = max(0.0, worst - idle_med) if worst is not None else None
+    res = {"ts": time.time(), "down": round(down, 1), "up": round(up, 1), "idle_ms": round(idle_med, 1), "jitter_ms": round(jitter, 1),
+           "loaded_down_ms": round(ld, 1) if ld else None, "loaded_up_ms": round(lu, 1) if lu else None,
+           "bloat_ms": round(inc, 1) if inc is not None else None, "grade": bloat_grade(inc), **{k: meta.get(k) for k in ("isp", "colo", "city", "country")},
+           "errors": sorted(set(err_d + err_u))[:5] if (down == 0 or up == 0) else []}
+    if job not in STOPPED and (down or up):
+        hist = jload("speedtests.json", []) or []
+        hist.append(res)
+        jsave("speedtests.json", hist[-200:])
+    yield {"type": "result", **res}
+    yield {"type": "end", "code": 0, "stopped": job in STOPPED}
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -2840,6 +3581,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             return self._json(MONITOR.data(since))
+        if path == "/api/speed/history":
+            return self._json(jload("speedtests.json", []) or [])
         if path == "/api/fixes":
             return self._json(fixes_available())
         if path == "/api/checks":
@@ -2894,14 +3637,18 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/monitor/stop":
                 MONITOR.stop()
                 return self._json({"ok": True})
+            if path == "/api/speed":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(speed_events(job))
             if path == "/api/fix":
                 job = uuid.uuid4().hex[:12]
                 return self._stream(fix_events(str(body.get("id")), job))
             if path == "/api/stop":
-                job = body.get("job")
+                job = str(body.get("job") or "")
                 p = JOBS.get(job)
+                if job:
+                    STOPPED.add(job)  # also stops in-process jobs (speed test, port check, LAN scan)
                 if p:
-                    STOPPED.add(job)
                     try:
                         p.terminate()
                     except Exception:

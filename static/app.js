@@ -94,6 +94,7 @@ const CHECK_FIXES = {
   gateway: [["restart_adapter"], ["renew_dhcp"]],
   internet: [["restart_adapter"], ["renew_dhcp"]],
   dns: [["flush_dns"], ["dns_public"]],
+  dnsprivacy: [["dns_public"]],
   https: [["sync_clock", /certificate|TLS/i]],
   clock: [["sync_clock"]],
   disks: [["clean_temp"], ["component_cleanup"], ["clean_linux"]],
@@ -283,7 +284,7 @@ const NET = Suite({
     return [
       ["Local IP", d("interfaces").local_ip], ["Interface", d("interfaces").interface], ["Gateway", d("interfaces").gateway],
       ["DNS servers", (d("dns").servers || []).slice(0, 3).join(", ")], ["Public IP", d("https").public_ip], ["Country", d("https").country],
-      ["Latency", lat?.avg != null ? `${lat.avg} ms` : null], ["Wi-Fi", d("wifi").ssid ? `${d("wifi").ssid} (${d("wifi").signal}%)` : null], ["MTU", d("mtu").mtu],
+      ["Latency", lat?.avg != null ? `${lat.avg} ms` : null], ["Router", d("router").model], ["Wi-Fi", d("wifi").ssid ? `${d("wifi").ssid} (${d("wifi").signal}%)` : null], ["MTU", d("mtu").mtu],
     ];
   },
   verdict: S => {
@@ -340,6 +341,78 @@ const DEV = Suite({
     return ["pass", "✓", "Device is healthy and well protected", `No hardware, stability or security problems found. Security score ${sc ?? "?"}/100.`];
   },
 });
+
+// ---------------------------------------------------------------- speed test
+const SP = { job: null, pts: [], phase: null };
+function spDraw() {
+  const cv = $("#sp-chart"), dpr = window.devicePixelRatio || 1, W = cv.clientWidth || 900, H = 200;
+  cv.style.height = H + "px"; cv.width = W * dpr; cv.height = H * dpr;
+  const g = cv.getContext("2d"); g.scale(dpr, dpr); g.clearRect(0, 0, W, H);
+  const L = 52, B = 18, T = 8, pw = W - L - 10, ph = H - T - B;
+  const pts = SP.pts.filter(p => p.mbps != null);
+  g.font = "11px ui-monospace, Consolas, monospace"; g.fillStyle = "#7d8a9c";
+  if (!pts.length) { g.fillText("Mbps over time appears here during the test.", L + 8, T + 20); return; }
+  let ymax = Math.max(10, ...pts.map(p => p.mbps)) * 1.15; const step = [1, 2, 5, 10, 20, 50, 100, 200, 250, 500, 1000, 2000].find(x => ymax / x <= 5) || 2000; ymax = Math.ceil(ymax / step) * step;
+  const X = t => L + t / 20 * pw, Y = v => T + ph - v / ymax * ph;
+  g.strokeStyle = "#243041"; g.textAlign = "right";
+  for (let v = 0; v <= ymax; v += step) { const y = Y(v); g.beginPath(); g.moveTo(L, y); g.lineTo(W - 10, y); g.stroke(); g.fillText(v + "", L - 6, y + 4); }
+  for (const [ph_, col] of [["download", "#3ddc97"], ["upload", "#6cb6ff"]]) {
+    const ps_ = pts.filter(p => p.phase === ph_); if (!ps_.length) continue;
+    g.strokeStyle = col; g.lineWidth = 2; g.beginPath();
+    ps_.forEach((p, i) => { const x = X(p.t + (ph_ === "upload" ? 10 : 0)), y = Y(p.mbps); i ? g.lineTo(x, y) : g.moveTo(x, y); });
+    g.stroke();
+  }
+  g.textAlign = "left"; g.fillStyle = "#3ddc97"; g.fillText("download", L + 6, H - 4); g.fillStyle = "#6cb6ff"; g.fillText("upload", L + pw / 2 + 6, H - 4);
+}
+const fmtMbps = v => v == null ? "—" : v >= 100 ? Math.round(v) : v.toFixed(1);
+function spVerdict(r) {
+  const out = [];
+  const g = r.grade;
+  if (g === "A+" || g === "A") out.push(["ok", `Bufferbloat ${g}: latency stays low under load (+${r.bloat_ms} ms), so calls and games won't lag while the line is busy.`]);
+  else if (g === "B") out.push(["", `Bufferbloat B: latency rises ${r.bloat_ms} ms under load. Mostly fine; heavy uploads may cause brief lag.`]);
+  else if (g !== "?") out.push(["err", `Bufferbloat ${g}: latency jumps ${r.bloat_ms} ms when the line is busy, which causes lag in calls and games during downloads and uploads. Fix: enable SQM/Smart Queue/QoS on the router (set it to ~90% of these speeds) or use a router that supports it (OpenWrt cake, Ubiquiti, eero, etc.).`]);
+  if (r.idle_ms > 60) out.push(["", `Idle latency of ${r.idle_ms} ms is high: you're on mobile/satellite/Wi-Fi far from the router, or the route to Cloudflare is poor.`]);
+  if (r.jitter_ms > 15) out.push(["", `Jitter of ${r.jitter_ms} ms is high. Usually Wi-Fi interference: try a cable or 5 GHz.`]);
+  if (r.errors?.length) out.push(["err", "Errors: " + r.errors.join("; ")]);
+  $("#sp-verdict").innerHTML = out.map(([c, t]) => `<div class="note ${c}">${esc(t)}</div>`).join("");
+}
+async function spHistory() {
+  const h = (await api("/api/speed/history").catch(() => [])).slice().reverse();
+  $("#sp-history").innerHTML = !h.length ? `<div class="empty" style="border:0">No tests yet.</div>` :
+    `<table><tr><th>When</th><th>Down</th><th>Up</th><th>Idle</th><th>Busy</th><th>Bufferbloat</th><th>Server</th><th>ISP</th></tr>${h.slice(0, 30).map(r =>
+      `<tr><td class="mono">${new Date(r.ts * 1000).toLocaleString()}</td><td class="mono">${fmtMbps(r.down)} Mbps</td><td class="mono">${fmtMbps(r.up)} Mbps</td><td class="mono">${r.idle_ms} ms</td>
+       <td class="mono">${Math.max(r.loaded_down_ms || 0, r.loaded_up_ms || 0) || "—"} ms</td><td><b>${esc(r.grade)}</b> <span class="muted">+${r.bloat_ms ?? "?"} ms</span></td>
+       <td>${esc([r.colo, r.country].filter(Boolean).join(", "))}</td><td>${esc(r.isp || "")}</td></tr>`).join("")}</table>`;
+}
+$("#sp-run").onclick = async () => {
+  SP.pts = []; spDraw(); $("#sp-verdict").innerHTML = "";
+  ["#sp-down", "#sp-up", "#sp-idle", "#sp-loaded", "#sp-grade"].forEach(x => $(x).textContent = "—");
+  $("#sp-grade").className = "v"; $("#sp-run").disabled = true; $("#sp-stop").disabled = false;
+  const lat = [];
+  try {
+    await stream("/api/speed", {}, ev => {
+      if (ev.type === "start") SP.job = ev.job;
+      else if (ev.type === "meta") $("#sp-meta").textContent = [ev.isp, ev.city || ev.colo, ev.country].filter(Boolean).join(" · ");
+      else if (ev.type === "phase") $("#sp-phase").textContent = { latency: "Measuring latency…", download: "Testing download…", upload: "Testing upload…" }[ev.phase];
+      else if (ev.type === "sample") {
+        if (ev.phase === "latency") { if (ev.ms != null) lat.push(ev.ms); $("#sp-idle").textContent = lat.length ? Math.round(lat.reduce((a, b) => a + b, 0) / lat.length) : "…"; }
+        else { SP.pts.push(ev); $(ev.phase === "download" ? "#sp-down" : "#sp-up").textContent = fmtMbps(ev.mbps); if (ev.lat != null) $("#sp-loaded").textContent = Math.round(ev.lat); spDraw(); }
+      }
+      else if (ev.type === "result") {
+        $("#sp-down").textContent = fmtMbps(ev.down); $("#sp-up").textContent = fmtMbps(ev.up);
+        $("#sp-idle").textContent = ev.idle_ms; $("#sp-jit").textContent = `ms · jitter ${ev.jitter_ms} ms`;
+        $("#sp-loaded").textContent = Math.max(ev.loaded_down_ms || 0, ev.loaded_up_ms || 0) || "—";
+        $("#sp-grade").textContent = ev.grade; $("#sp-grade").className = "v " + ev.grade[0]; $("#sp-bloat").textContent = ev.bloat_ms != null ? `+${ev.bloat_ms} ms under load` : "";
+        spVerdict(ev); SP.last = ev;
+      }
+      else if (ev.type === "error") $("#sp-verdict").innerHTML = `<div class="note err">${esc(ev.error)}</div>`;
+      else if (ev.type === "end") $("#sp-phase").textContent = ev.stopped ? "Stopped." : "Done.";
+    });
+  } catch (e) { $("#sp-verdict").innerHTML = `<div class="note err">${esc(e.message)}</div>`; }
+  SP.job = null; $("#sp-run").disabled = false; $("#sp-stop").disabled = true; spHistory();
+};
+$("#sp-stop").onclick = () => SP.job && api("/api/stop", { job: SP.job });
+$$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "speed") { spHistory(); setTimeout(spDraw, 0); } }));
 
 // ---------------------------------------------------------------- monitor
 const MON = { samples: [], total: 0, started: null, incidents: [], running: false, cfg: {}, win: 900, timer: null };

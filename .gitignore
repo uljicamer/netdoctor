@@ -5,3 +5,4 @@ dist/
 usb/
 *.spec
 .venv/
+netdoctor-data/
