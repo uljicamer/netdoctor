@@ -6,3 +6,5 @@ usb/
 *.spec
 .venv/
 netdoctor-data/
+build_info.json
+.netdoctor-version

@@ -4034,7 +4034,8 @@ def lan_update(netid, key, label=None, forget=False):
 
 # --------------------------------------------------------------------------- threat intel: IOC checker + CVE lookup
 
-API_KEYS = {"virustotal": "VirusTotal", "abuseipdb": "AbuseIPDB", "abusech": "abuse.ch (ThreatFox, URLhaus, MalwareBazaar)", "nvd": "NVD (CVE lookups, optional)"}
+API_KEYS = {"virustotal": "VirusTotal", "abuseipdb": "AbuseIPDB", "abusech": "abuse.ch (ThreatFox, URLhaus, MalwareBazaar)", "nvd": "NVD (CVE lookups, optional)",
+            "github": "GitHub token (updates from a private repo)"}
 
 
 class RateLimit:
@@ -4605,6 +4606,270 @@ class Scheduler:
 SCHED = Scheduler()
 
 
+# --------------------------------------------------------------------------- self-update
+
+DEFAULT_REPO = "uljicamer/netdoctor"
+RUN_ARGS = {}   # set in main(): port/host, used to restart on the same port
+
+
+def build_info():
+    try:
+        with open(os.path.join(getattr(sys, "_MEIPASS", APP_DIR), "build_info.json"), encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def update_repo():
+    return cfg_get("update_repo") or build_info().get("repo") or DEFAULT_REPO
+
+
+def update_mode():
+    if FROZEN:
+        return "exe"
+    if os.path.isdir(os.path.join(APP_DIR, ".git")) and shutil.which("git"):
+        return "git"
+    return "source"
+
+
+def _git(*args, timeout=60):
+    return run(["git", "-C", APP_DIR] + list(args), timeout)
+
+
+def current_version():
+    m = update_mode()
+    if m == "exe":
+        b = build_info()
+        return {"build": b.get("build"), "sha": b.get("sha")}
+    if m == "git":
+        rc, sha = _git("rev-parse", "HEAD")
+        return {"sha": sha.strip() if rc == 0 else None}
+    try:
+        with open(os.path.join(APP_DIR, ".netdoctor-version")) as f:
+            return {"sha": f.read().strip() or None}
+    except OSError:
+        return {"sha": None}
+
+
+class _StripAuthRedirect(urllib.request.HTTPRedirectHandler):
+    """GitHub asset downloads redirect to S3, which rejects a second auth header."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urlparse(newurl).hostname != urlparse(req.full_url).hostname:
+            for d in (new.headers, new.unredirected_hdrs):
+                d.pop("Authorization", None)
+        return new
+
+
+def gh_req(path, accept="application/vnd.github+json", raw=False, timeout=30):
+    url = path if path.startswith("http") else "https://api.github.com" + path
+    h = {"Accept": accept, "User-Agent": "NetDoctor/" + VERSION, "X-GitHub-Api-Version": "2022-11-28"}
+    tok = cfg_get("github")
+    if tok:
+        h["Authorization"] = "Bearer " + tok
+    opener = urllib.request.build_opener(_StripAuthRedirect())
+    try:
+        with opener.open(urllib.request.Request(url, headers=h), timeout=timeout) as r:
+            status, data = r.status, r.read(200_000_000)
+    except urllib.error.HTTPError as e:
+        status, data = e.code, e.read() or b""
+    if raw:
+        return status, data
+    try:
+        return status, json.loads(data.decode("utf-8", "replace"))
+    except ValueError:
+        return status, data.decode("utf-8", "replace")
+
+
+def _gh_err(status, what):
+    if status in (401, 403):
+        return "GitHub refused access (token missing, expired or without access to %s)." % what
+    if status == 404:
+        return ("Couldn't see %s. It's private, so add a GitHub token in the update settings "
+                "(fine-grained token, read-only access to Contents on this repo), or make the repo public." % what)
+    return "GitHub API error HTTP %s." % status
+
+
+_UPD_CACHE = {}
+
+
+def check_update(force=False):
+    if not force and _UPD_CACHE.get("ts", 0) > time.time() - 3600:
+        return _UPD_CACHE["res"]
+    m, cur, repo = update_mode(), current_version(), update_repo()
+    res = {"mode": m, "repo": repo, "current": cur, "available": False, "changes": [], "error": None}
+    try:
+        if m == "git":
+            rc, out = _git("fetch", "--quiet", "origin", timeout=90)
+            if rc != 0:
+                raise ValueError("git fetch failed: " + out.strip()[:300])
+            rc, behind = _git("rev-list", "--count", "HEAD..@{u}")
+            if rc != 0:
+                raise ValueError("This checkout has no upstream branch: " + behind.strip()[:200])
+            n = int(behind.strip() or 0)
+            res["latest"] = {"sha": _git("rev-parse", "@{u}")[1].strip()}
+            res["available"] = n > 0
+            res["changes"] = [l for l in _git("log", "--format=%h %s", "HEAD..@{u}")[1].splitlines() if l.strip()][:50]
+            dirty = [l for l in _git("status", "--porcelain", "--untracked-files=no")[1].splitlines() if l.strip()]
+            if dirty:
+                res["warning"] = "You have local changes to tracked files, so git can't fast-forward until they're committed or reverted: " + ", ".join(l[3:] for l in dirty[:5])
+        elif m == "source":
+            st, j = gh_req("/repos/%s/commits/HEAD" % repo)
+            if st != 200 or not isinstance(j, dict):
+                raise ValueError(_gh_err(st, repo))
+            latest = j["sha"]
+            res["latest"] = {"sha": latest, "message": (j.get("commit") or {}).get("message", "").splitlines()[0]}
+            res["available"] = latest != cur.get("sha")
+            if cur.get("sha") and res["available"]:
+                st, c = gh_req("/repos/%s/compare/%s...%s" % (repo, cur["sha"], latest))
+                if st == 200 and isinstance(c, dict):
+                    res["changes"] = ["%s %s" % (x["sha"][:7], x["commit"]["message"].splitlines()[0]) for x in c.get("commits", [])][::-1][:50]
+            elif not cur.get("sha"):
+                res["changes"] = ["(Version of these files is unknown: updating once records it.)"]
+        else:
+            st, j = gh_req("/repos/%s/releases/latest" % repo)
+            if st != 200 or not isinstance(j, dict):
+                raise ValueError(_gh_err(st, repo) if st != 404 or not cfg_get("github") else "No releases published in %s yet." % repo)
+            want = "NetDoctor-windows.zip" if IS_WIN else "netdoctor-linux" if IS_LINUX else None
+            asset = next((a for a in j.get("assets", []) if a.get("name") == want), None)
+            m_ = re.search(r"(\d+)$", j.get("tag_name") or "")
+            latest_build = int(m_.group(1)) if m_ else None
+            res["latest"] = {"build": latest_build, "tag": j.get("tag_name"), "sha": j.get("target_commitish"), "published": j.get("published_at")}
+            res["available"] = bool(asset) and latest_build is not None and latest_build > int(cur.get("build") or 0)
+            if not asset:
+                res["error"] = "The latest release has no %s build." % (want or "build for this OS")
+            sha_new = j.get("target_commitish")
+            if res["available"] and cur.get("sha") and sha_new and re.fullmatch(r"[0-9a-f]{40}", sha_new):
+                st, c = gh_req("/repos/%s/compare/%s...%s" % (repo, cur["sha"], sha_new))
+                if st == 200 and isinstance(c, dict):
+                    res["changes"] = ["%s %s" % (x["sha"][:7], x["commit"]["message"].splitlines()[0]) for x in c.get("commits", [])][::-1][:50]
+            if not res["changes"] and j.get("body"):
+                res["changes"] = [l.strip("* -") for l in j["body"].splitlines() if l.strip()][:20]
+            res["asset"] = asset and {"url": asset["url"], "name": asset["name"], "size": asset.get("size")}
+    except ValueError as e:
+        res["error"] = str(e)
+    except Exception as e:
+        res["error"] = "Update check failed: %s" % e
+    _UPD_CACHE.update(ts=time.time(), res=res)
+    return res
+
+
+def restart_self(delay=1.0):
+    """Restart NetDoctor on the same port (same privileges), after the current response is flushed."""
+    args = ["--port", str(RUN_ARGS.get("port", 8765)), "--no-browser", "--wait-port"]
+    if RUN_ARGS.get("host") and RUN_ARGS["host"] != "127.0.0.1":
+        args += ["--host", RUN_ARGS["host"]]
+    cmd = [sys.executable] + ([] if FROZEN else [os.path.join(APP_DIR, "netdoctor.py")]) + args
+
+    def go():
+        MONITOR.stop_evt.set()
+        for p in list(JOBS.values()):
+            try:
+                p.kill()
+            except Exception:
+                pass
+        if IS_WIN:
+            subprocess.Popen(cmd, cwd=APP_DIR, creationflags=subprocess.CREATE_NEW_CONSOLE, close_fds=True)
+            os._exit(0)
+        else:
+            os.execv(cmd[0], cmd)   # same PID, same terminal; Ctrl+C keeps working
+
+    threading.Timer(delay, go).start()
+
+
+def _replace_running_binary(new_bytes):
+    exe = sys.executable
+    new, old = exe + ".new", exe + ".old"
+    with open(new, "wb") as f:
+        f.write(new_bytes)
+    if not IS_WIN:
+        os.chmod(new, 0o755)
+    try:
+        if os.path.exists(old):
+            os.remove(old)
+    except OSError:
+        pass
+    os.replace(exe, old)        # renaming a running .exe is allowed on Windows; on Linux it's just an inode
+    try:
+        os.replace(new, exe)
+    except OSError:
+        os.replace(old, exe)    # roll back
+        raise
+
+
+def update_events(job):
+    info = check_update(force=True)
+    yield {"type": "start", "job": job, "cmd": "Update (%s)" % info["mode"]}
+    if info.get("error") and not info.get("available"):
+        raise ValueError(info["error"])
+    if not info["available"]:
+        yield {"type": "line", "text": "Already up to date."}
+        yield {"type": "end", "code": 0}
+        return
+    m = info["mode"]
+    if m == "git":
+        yield {"type": "line", "text": "$ git pull --ff-only"}
+        rc, out = _git("pull", "--ff-only", timeout=180)
+        for l in out.splitlines():
+            yield {"type": "line", "text": l}
+        if rc != 0:
+            raise ValueError("git pull failed. Fix the issue above (usually local changes) and try again.")
+    elif m == "source":
+        sha = info["latest"]["sha"]
+        yield {"type": "line", "text": "Downloading %s @ %s…" % (info["repo"], sha[:7])}
+        st, data = gh_req("/repos/%s/zipball/%s" % (info["repo"], sha), accept="application/vnd.github+json", raw=True, timeout=120)
+        if st != 200:
+            raise ValueError(_gh_err(st, info["repo"]))
+        import io
+        import zipfile
+        z = zipfile.ZipFile(io.BytesIO(data))
+        root = z.namelist()[0].split("/")[0] + "/"
+        n = 0
+        for name in z.namelist():
+            rel = name[len(root):]
+            if not rel or name.endswith("/") or rel.startswith(("netdoctor-data/", ".git/")):
+                continue
+            dest = os.path.normpath(os.path.join(APP_DIR, rel))
+            if not dest.startswith(APP_DIR + os.sep):
+                continue
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(z.read(name))
+            n += 1
+        with open(os.path.join(APP_DIR, ".netdoctor-version"), "w") as f:
+            f.write(sha)
+        yield {"type": "line", "text": "Updated %d files." % n}
+    else:
+        a = info["asset"]
+        yield {"type": "line", "text": "Downloading %s (build %s, %.1f MB)…" % (a["name"], info["latest"]["build"], (a.get("size") or 0) / 1e6)}
+        st, data = gh_req(a["url"], accept="application/octet-stream", raw=True, timeout=300)
+        if st != 200 or len(data) < 100_000:
+            raise ValueError(_gh_err(st, info["repo"]) if st != 200 else "Download looks incomplete.")
+        if a["name"].endswith(".zip"):
+            import io
+            import zipfile
+            z = zipfile.ZipFile(io.BytesIO(data))
+            member = next((x for x in z.namelist() if x.lower().endswith("netdoctor.exe")), None)
+            if not member:
+                raise ValueError("NetDoctor.exe not found in the release zip.")
+            data = z.read(member)
+        yield {"type": "line", "text": "Replacing %s…" % os.path.basename(sys.executable)}
+        _replace_running_binary(data)
+    _UPD_CACHE.clear()
+    yield {"type": "line", "text": "Restarting NetDoctor…"}
+    yield {"type": "restart"}
+    yield {"type": "end", "code": 0}
+    restart_self()
+
+
+def cleanup_old_binary():
+    if FROZEN:
+        try:
+            os.remove(sys.executable + ".old")
+        except OSError:
+            pass
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -5071,6 +5336,9 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(SCHED.view(int(q.get("since") or 0)))
             except ValueError as e:
                 return self._json({"error": str(e)}, 400)
+        if path == "/api/update/info":
+            return self._json({"mode": update_mode(), "current": current_version(), "repo": update_repo(), "version": VERSION,
+                               "has_token": bool(cfg_get("github")), "cached": _UPD_CACHE.get("res")})
         if path == "/api/settings":
             return self._json(settings_view())
         if path == "/api/lan/inventory":
@@ -5143,6 +5411,21 @@ class Handler(BaseHTTPRequestHandler):
                     raise ValueError("A scheduled run is already in progress.")
                 threading.Thread(target=SCHED.run_now, args=(body.get("suites") or None,), daemon=True).start()
                 return self._json({"ok": True})
+            if path == "/api/update/check":
+                return self._json(check_update(force=bool(body.get("force"))))
+            if path == "/api/update/apply":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(update_events(job))
+            if path == "/api/update/config":
+                repo = (body.get("repo") or "").strip()
+                if repo and not re.fullmatch(r"[\w.-]+/[\w.-]+", repo):
+                    raise ValueError("Repo must look like owner/name.")
+                if "repo" in body:
+                    cfg_set("update_repo", repo)
+                if isinstance(body.get("token"), str):
+                    cfg_set("github", body["token"].strip())
+                _UPD_CACHE.clear()
+                return self._json({"ok": True, "repo": update_repo(), "has_token": bool(cfg_get("github"))})
             if path == "/api/settings":
                 for k, v in (body.get("keys") or {}).items():
                     if k in API_KEYS and isinstance(v, str) and len(v) < 300:
@@ -5204,10 +5487,21 @@ def main():
     ap.add_argument("--port", type=int, default=8765)
     ap.add_argument("--host", default="127.0.0.1", help="bind address (default 127.0.0.1, local only)")
     ap.add_argument("--no-browser", action="store_true")
+    ap.add_argument("--wait-port", action="store_true", help=argparse.SUPPRESS)  # used by self-update restart
     a = ap.parse_args()
+    cleanup_old_binary()
 
     srv = None
+    if a.wait_port:   # restarting after an update: wait for the old process to release the port
+        t_end = time.time() + 20
+        while time.time() < t_end and srv is None:
+            try:
+                srv = ThreadingHTTPServer((a.host, a.port), Handler)
+            except OSError:
+                time.sleep(0.3)
     for port in range(a.port, a.port + 20):
+        if srv:
+            break
         try:
             srv = ThreadingHTTPServer((a.host, port), Handler)
             break
@@ -5217,6 +5511,7 @@ def main():
         sys.exit("No free port found near %d" % a.port)
     srv.daemon_threads = True
     port = srv.server_address[1]
+    RUN_ARGS.update(port=port, host=a.host)
     if a.host in ("127.0.0.1", "localhost", "::1"):
         Handler.allowed_hosts = {"127.0.0.1:%d" % port, "localhost:%d" % port, "[::1]:%d" % port}
     else:

@@ -1203,6 +1203,72 @@ $("#sc-run").onclick = async () => {
 setInterval(scPoll, 20000);
 $$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "history") { histLoad(); scPoll().then(v => v && scRender(v)); } }));
 
+// ---------------------------------------------------------------- self-update
+const MODE_TXT = { git: "git checkout: updates with git pull", source: "source files: downloads the latest code from GitHub", exe: "standalone build: downloads the latest release from GitHub" };
+function updRender(r, info) {
+  const cur = r?.current || info?.current || {};
+  const mode = r?.mode || info?.mode;
+  $("#upd-info").innerHTML = `Version ${esc(INFO.version)}${cur.build ? " · build " + esc(cur.build) : ""}${cur.sha ? ` · <code>${esc(cur.sha.slice(0, 7))}</code>` : ""} · ${esc(MODE_TXT[mode] || mode || "")} · repo <code>${esc(r?.repo || info?.repo || "")}</code>`;
+  if (!r) return;
+  const msgs = [];
+  if (r.error) msgs.push(["err", r.error]);
+  else if (r.available) msgs.push(["ok", `A newer version is available${r.latest?.build ? " (build " + r.latest.build + ")" : ""}.`]);
+  else msgs.push(["", "You're on the latest version."]);
+  if (r.warning) msgs.push(["", r.warning]);
+  $("#upd-status").innerHTML = msgs.map(([c, t]) => `<div class="note ${c}">${esc(t)}</div>`).join("");
+  $("#upd-changes").innerHTML = r.available && r.changes?.length ? `<b>What's new:</b>` + r.changes.map(l => { const m = l.match(/^([0-9a-f]{7}) (.*)$/); return `<div class="c">${m ? `<code>${m[1]}</code>${esc(m[2])}` : esc(l)}</div>`; }).join("") : "";
+  $("#upd-apply").disabled = !r.available;
+  $("#upd-btn").classList.toggle("has", !!r.available);
+  $("#upd-btn").title = r.available ? "A new version is available" : "Check for a newer version";
+}
+async function updCheck(force) {
+  $("#upd-check").disabled = true; $("#upd-check").textContent = "Checking…";
+  let r; try { r = await api("/api/update/check", { force }); } catch (e) { r = { error: e.message }; }
+  $("#upd-check").disabled = false; $("#upd-check").textContent = "Check now";
+  updRender(r); return r;
+}
+async function updOpen() {
+  $("#upd-modal").classList.remove("hidden");
+  const info = await api("/api/update/info").catch(() => ({}));
+  $("#upd-repo").value = info.repo || ""; $("#upd-token").value = ""; $("#upd-token").placeholder = info.has_token ? "saved ✓ (type to replace)" : "not set";
+  updRender(info.cached, info);
+  if (!info.cached) updCheck(false);
+}
+async function waitForRestart() {
+  const t0 = Date.now();
+  while (Date.now() - t0 < 60000) {
+    await new Promise(r => setTimeout(r, 1000));
+    try {
+      const html = await (await fetch("/", { cache: "no-store" })).text();
+      const tok = (html.match(/ND_TOKEN = "([^"]+)"/) || [])[1];
+      if (tok && tok !== TOKEN) { location.reload(); return; }
+    } catch {}
+  }
+  $("#upd-status").innerHTML = `<div class="note err">NetDoctor didn't come back after 60 s. Start it again manually.</div>`;
+}
+$("#upd-btn").onclick = updOpen;
+$("#upd-close").onclick = () => $("#upd-modal").classList.add("hidden");
+$("#upd-modal").onclick = e => { if (e.target.id === "upd-modal") $("#upd-modal").classList.add("hidden"); };
+$("#upd-check").onclick = () => updCheck(true);
+$("#upd-save").onclick = async () => {
+  const body = { repo: $("#upd-repo").value.trim() }; if ($("#upd-token").value) body.token = $("#upd-token").value;
+  try { await api("/api/update/config", body); toast("Saved"); await updOpen(); updCheck(true); } catch (e) { toast(e.message); }
+};
+$("#upd-apply").onclick = async () => {
+  const log = $("#upd-log"); log.textContent = ""; log.classList.remove("hidden");
+  $("#upd-apply").disabled = true; $("#upd-check").disabled = true;
+  let restarting = false;
+  try {
+    await stream("/api/update/apply", {}, ev => {
+      if (ev.type === "line") consoleAppend(log, ev.text);
+      else if (ev.type === "restart") restarting = true;
+      else if (ev.type === "error") consoleAppend(log, "Error: " + ev.error, "err-line");
+    });
+  } catch (e) { consoleAppend(log, "Error: " + e.message, "err-line"); }
+  if (restarting) { $("#upd-status").innerHTML = `<div class="note ok">Updated. Restarting, and this page reloads by itself…</div>`; waitForRestart(); }
+  else { $("#upd-apply").disabled = false; $("#upd-check").disabled = false; }
+};
+
 // ---------------------------------------------------------------- support bundle
 function suiteSection(S, title, anchor) {
   const done = S.checks.some(c => S.results[c.id]);
@@ -1287,6 +1353,7 @@ $("#bundle").onclick = supportBundle;
     NET.init(); DEV.init(); renderQuickFixes();
     await monPoll(); if (MON.running && !MON.timer) MON.timer = setInterval(monPoll, 2000);
     scPoll();
+    setTimeout(() => api("/api/update/check", {}).then(r => updRender(r)).catch(() => {}), 3000);
   }
   catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="note err" style="margin:16px">Can't talk to the NetDoctor backend: ${esc(e.message)}. Is it still running? Reload the page after restarting it.</div>`); return; }
   setPreset("quick");

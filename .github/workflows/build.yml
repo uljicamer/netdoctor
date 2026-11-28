@@ -3,7 +3,6 @@ name: Build
 on:
   push:
     branches: [main]
-    tags: ["v*"]
   pull_request:
   workflow_dispatch:
 
@@ -13,6 +12,8 @@ permissions:
 jobs:
   windows:
     runs-on: windows-latest
+    outputs:
+      tag: build-${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
 
@@ -23,10 +24,15 @@ jobs:
       - name: Sanity check
         run: python -m py_compile netdoctor.py
 
+      - name: Stamp build info (used by the in-app updater)
+        shell: pwsh
+        run: |
+          @{ build = [int]$env:GITHUB_RUN_NUMBER; sha = $env:GITHUB_SHA; repo = $env:GITHUB_REPOSITORY } | ConvertTo-Json | Set-Content build_info.json -Encoding utf8NoBOM
+
       - name: Build NetDoctor.exe
         run: |
           python -m pip install --upgrade pyinstaller
-          python -m PyInstaller --onefile --clean --noconfirm --name NetDoctor --add-data "static;static" netdoctor.py
+          python -m PyInstaller --onefile --clean --noconfirm --name NetDoctor --add-data "static;static" --add-data "build_info.json;." netdoctor.py
 
       - name: Assemble USB folder
         shell: pwsh
@@ -41,9 +47,43 @@ jobs:
           name: NetDoctor-windows
           path: usb/NetDoctor/
 
-      - name: Publish release (on version tags)
-        if: startsWith(github.ref, 'refs/tags/v')
+      - name: Publish release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: build-${{ github.run_number }}
+          name: NetDoctor build ${{ github.run_number }}
+          target_commitish: ${{ github.sha }}
           files: NetDoctor-windows.zip
           generate_release_notes: true
+          make_latest: true
+
+  linux:
+    runs-on: ubuntu-22.04   # older glibc, so the binary runs on more distros
+    needs: windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build netdoctor (Linux)
+        run: |
+          printf '{"build": %s, "sha": "%s", "repo": "%s"}\n' "$GITHUB_RUN_NUMBER" "$GITHUB_SHA" "$GITHUB_REPOSITORY" > build_info.json
+          python -m pip install --upgrade pyinstaller
+          python -m PyInstaller --onefile --clean --noconfirm --name netdoctor --add-data "static:static" --add-data "build_info.json:." netdoctor.py
+          mv dist/netdoctor netdoctor-linux
+          ./netdoctor-linux --help > /dev/null
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: netdoctor-linux
+          path: netdoctor-linux
+
+      - name: Attach to release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.windows.outputs.tag }}
+          files: netdoctor-linux

@@ -90,5 +90,16 @@ A portable nmap can go in `nmap/nmap` next to the binary, but on Linux it's easi
 
 ## Automatic builds
 
-Every push to `main` builds `NetDoctor.exe` on GitHub Actions. Download it from the **Actions** tab: open the latest run and grab the **NetDoctor-windows** artifact.
-To publish a release with a downloadable zip, push a version tag: `git tag v1.0 && git push origin v1.0`.
+Every push to `main` builds `NetDoctor.exe` (Windows) and `netdoctor-linux` on GitHub Actions and publishes them as a **Release** (`build-N`). Download the latest from the repo's **Releases** page.
+
+## Updating
+
+Click **Update** in the top-right corner. A green dot means a newer version is available. NetDoctor shows what changed, updates itself and restarts on the same address with the same admin rights; the page reloads on its own.
+
+| Installed as | How it updates |
+|---|---|
+| `git clone` | `git pull --ff-only` (uses your normal git login) |
+| Downloaded source ZIP | downloads the latest code from GitHub and replaces the program files (your `netdoctor-data` is never touched) |
+| `NetDoctor.exe` / `netdoctor-linux` | downloads the latest Release build and swaps the running program |
+
+Because the repo is private, the ZIP and .exe installs need a GitHub token: GitHub → Settings → Developer settings → Fine-grained tokens → only this repository → **Contents: Read-only**. Paste it under Update → Repository & GitHub token. If the repo is ever made public, no token is needed.
