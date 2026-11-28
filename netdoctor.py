@@ -2396,6 +2396,455 @@ $adm=@(Get-LocalGroupMember -SID 'S-1-5-32-544' | ForEach-Object { "$($_.Name)" 
     return R("pass", "No risky settings found (%s)." % ", ".join(good), raw)
 
 
+# ---------------------------------------------------------------- device: temps, drivers, apps, remote tools, persistence
+
+FIXES.update({
+    "temps": {"all": ["Clean dust out of the vents and fans (compressed air), and make sure air can get in, so not on a bed or carpet for laptops.",
+                      "Check the fans actually spin; replace thermal paste on older machines (3+ years).",
+                      "Close whatever is using the CPU (see the CPU check); for laptops, a cooling pad helps."],
+              "win": ["Exact per-core temperatures and fan speeds: HWiNFO or LibreHardwareMonitor (free)."]},
+    "drivers": {"win": ["Get current drivers from the PC/motherboard/laptop maker's support page (or Intel/AMD/NVIDIA directly for GPU, Wi-Fi and chipset).",
+                        "Settings > Windows Update > Advanced options > Optional updates > Driver updates.",
+                        "Avoid third-party 'driver updater' tools; they're a common source of adware."],
+                "linux": ["Drivers come with the kernel: install updates and reboot (`sudo apt full-upgrade`), or install a newer HWE kernel on LTS releases."]},
+    "appupdates": {"win": ["Update everything at once: `winget upgrade --all` (there's a one-click fix). Some installers will show their own prompts."],
+                   "linux": ["Flatpak: `flatpak update`; Snap: `sudo snap refresh`"],
+                   "mac": ["Homebrew: `brew upgrade`; App Store: open App Store > Updates."]},
+    "remotetools": {"all": ["Remote-access tools are legitimate, but they're also the #1 tool of tech-support scammers and are often left behind after a scam call.",
+                            "If you (or your IT) didn't install one on purpose, uninstall it and change passwords for email and banking from a different device.",
+                            "If you keep one: set a strong unattended-access password with 2FA, and disable unattended access if you don't need it."],
+                    "win": ["Uninstall: Settings > Apps > Installed apps. Portable versions (not installed) run from Downloads/Desktop, so delete the file and end the process in Task Manager."]},
+    "persistence": {"all": ["Review each flagged entry: do you recognise the program? Search the file name and path online.",
+                            "High-severity entries (encoded PowerShell, scripts from Temp/Public, WMI consumers, LD_PRELOAD) are common malware patterns, so investigate before rebooting."],
+                    "win": ["Remove an entry with Sysinternals Autoruns (free, from Microsoft), which shows and disables every autostart location.",
+                            "Run a full scan plus Microsoft Defender Offline scan (admin PowerShell: `Start-MpWDOScan`)."],
+                    "linux": ["Inspect: `systemctl cat <unit>`, `crontab -l`, `sudo cat /etc/ld.so.preload`; remove what you don't recognise."],
+                    "mac": ["Inspect plists in ~/Library/LaunchAgents and /Library/Launch*: `launchctl list`; remove with `launchctl bootout` then delete the plist."]},
+})
+
+
+@check("temps", "Temperatures & fans", "CPU/GPU/drive temperatures and fan speeds where the OS exposes them.", group="health")
+def chk_temps():
+    sens = []  # (kind, name, °C)
+    fans = []
+    if IS_WIN:
+        j, raw = ps(r'''
+$z=@(Get-CimInstance Win32_PerfFormattedData_Counters_ThermalZoneInformation | ForEach-Object { [pscustomobject]@{name="$($_.Name)"; c=[math]::Round($_.Temperature - 273.15,1)} })
+$a=@(Get-CimInstance -Namespace root/wmi -ClassName MSAcpi_ThermalZoneTemperature | ForEach-Object { [pscustomobject]@{name="$($_.InstanceName)"; c=[math]::Round($_.CurrentTemperature/10 - 273.15,1)} })
+[pscustomobject]@{zones=$z; acpi=$a} | ConvertTo-Json -Compress -Depth 3''')
+        for z in aslist((j or {}).get("zones")) + aslist((j or {}).get("acpi")):
+            c = z.get("c")
+            if isinstance(c, (int, float)) and 5 < c < 125:
+                sens.append(("ACPI", "Thermal zone %s" % re.sub(r"^\\_TZ\.|_0$", "", z.get("name") or "").strip("\\"), c))
+    elif IS_LINUX:
+        base = "/sys/class/hwmon"
+        for h in sorted(os.listdir(base)) if os.path.isdir(base) else []:
+            hp = os.path.join(base, h)
+            name = rd(hp + "/name")
+            kind = ("CPU" if name in ("coretemp", "k10temp", "zenpower", "cpu_thermal", "soc_thermal") else "GPU" if name in ("amdgpu", "nouveau", "radeon", "i915")
+                    else "Drive" if name in ("nvme", "drivetemp") else "Board")
+            for f in sorted(os.listdir(hp)):
+                m = re.match(r"temp(\d+)_input$", f)
+                if m:
+                    try:
+                        c = int(rd(os.path.join(hp, f)) or 0) / 1000.0
+                    except ValueError:
+                        continue
+                    if 5 < c < 125:
+                        sens.append((kind, "%s %s" % (name, rd("%s/temp%s_label" % (hp, m.group(1))) or "#" + m.group(1)), round(c, 1)))
+                m = re.match(r"fan(\d+)_input$", f)
+                if m:
+                    try:
+                        fans.append(("%s fan %s" % (name, rd("%s/fan%s_label" % (hp, m.group(1))) or m.group(1)), int(rd(os.path.join(hp, f)) or 0)))
+                    except ValueError:
+                        pass
+        raw = ""
+    else:
+        raw = run(["pmset", "-g", "therm"])[1]
+        lim = re.search(r"CPU_Speed_Limit\s*=\s*(\d+)", raw)
+        if lim and int(lim.group(1)) < 100:
+            return R("warn", "The Mac is thermally throttling (CPU limited to %s%% speed)." % lim.group(1), raw, fixes("temps"))
+        if "warning level" in raw.lower() and "no thermal warning" not in raw.lower():
+            return R("warn", "macOS reports a thermal warning.", raw, fixes("temps"))
+    if shutil.which("nvidia-smi"):
+        rc, out = run(["nvidia-smi", "--query-gpu=name,temperature.gpu,fan.speed", "--format=csv,noheader,nounits"])
+        for line in out.splitlines():
+            p = [x.strip() for x in line.split(",")]
+            if len(p) >= 2 and p[1].isdigit():
+                sens.append(("GPU", p[0], float(p[1])))
+                if len(p) > 2 and p[2].isdigit():
+                    fans.append((p[0] + " fan", "%s%%" % p[2]))
+    if IS_MAC and not sens:
+        return R("pass", "No thermal throttling reported.", raw)
+    if not sens:
+        return R("info", "This system doesn't expose temperature sensors to Windows without extra tools (normal on many PCs)." if IS_WIN
+                 else "No temperature sensors found (VMs and some hardware don't expose them).", raw, fixes("temps") if IS_WIN else None)
+    lines = ["%-6s %-40s %5.1f °C" % s for s in sorted(sens, key=lambda x: -x[2])] + ([""] + ["%-46s %s" % (n, "%s RPM" % v if isinstance(v, int) else v) for n, v in fans] if fans else [])
+    if IS_WIN:
+        lines.append("\n(ACPI thermal zones are motherboard estimates, not exact CPU core temperatures.)")
+    hot = max(sens, key=lambda s: s[2])
+    limits = {"CPU": (85, 95), "GPU": (85, 92), "Drive": (65, 75), "Board": (80, 90), "ACPI": (80, 90)}
+    w, f = limits.get(hot[0], (85, 95))
+    stuck = [n for n, v in fans if v == 0]
+    data = {"max_c": hot[2]}
+    summ = "Hottest: %s %.0f °C" % (hot[1], hot[2])
+    if hot[2] >= f:
+        return R("fail", summ + ". That's dangerously hot and will throttle or shut down.", "\n".join(lines), fixes("temps"), data)
+    if hot[2] >= w:
+        return R("warn", summ + ". Running hot.", "\n".join(lines), fixes("temps"), data)
+    if stuck and hot[2] >= 60:
+        return R("warn", summ + ", and a fan reports 0 RPM (%s)." % ", ".join(stuck), "\n".join(lines), fixes("temps"), data)
+    return R("pass", summ + ", which is normal." + (" Fans: %s." % ", ".join("%s %s" % (n.split()[-1], v) for n, v in fans[:3]) if fans else ""), "\n".join(lines), data=data)
+
+
+@check("drivers", "Driver age", "Very old network, graphics and storage drivers.", group="health")
+def chk_drivers():
+    if IS_WIN:
+        j, raw = ps(r'''@(Get-CimInstance Win32_PnPSignedDriver | Where-Object { $_.DeviceClass -in @('NET','DISPLAY','SCSIADAPTER','HDC','BLUETOOTH','MEDIA') -and $_.DriverDate } | ForEach-Object { [pscustomobject]@{name="$($_.DeviceName)"; cls="$($_.DeviceClass)"; ver="$($_.DriverVersion)"; date=$_.DriverDate.ToString('yyyy-MM-dd'); prov="$($_.DriverProviderName)"} }) | ConvertTo-Json -Compress''', timeout=60)
+        drv = aslist(j)
+        if not drv:
+            return R("skip", "Couldn't list drivers.", raw)
+        now = time.time()
+        rows, old = [], []
+        for d in drv:
+            try:
+                age = (now - time.mktime(time.strptime(d["date"], "%Y-%m-%d"))) / 86400 / 365.25
+            except (ValueError, KeyError):
+                continue
+            inbox = (d.get("prov") or "").lower().startswith("microsoft")
+            rows.append("%-6s %-48s %-18s %s  %-12s %s" % (d["cls"], (d["name"] or "?")[:48], d["ver"], d["date"], "(%.1f y)" % age, d.get("prov") or ""))
+            limit = 3 if d["cls"] in ("NET", "DISPLAY", "SCSIADAPTER", "HDC") else 5
+            if not inbox and age > limit and not re.search(r"virtual|miniport|hyper-v|vmware|tap-windows|wintun|wireguard", d["name"] or "", re.I):
+                old.append((d["name"], age, d["cls"]))
+        raw = "\n".join(sorted(rows))
+        if old:
+            old.sort(key=lambda x: -x[1])
+            return R("warn", "%d outdated driver(s): %s." % (len(old), "; ".join("%s (%.0f years old)" % (n, a) for n, a, _ in old[:3])), raw, fixes("drivers"))
+        return R("pass", "Network, graphics and storage drivers are reasonably current (%d checked)." % len(rows), raw)
+    if IS_LINUX:
+        v = run(["uname", "-v"])[1]
+        m = re.search(r"(\w{3})\s+(\w{3})\s+(\d+)\s+[\d:]+\s+\w+\s+(\d{4})", v)
+        raw = "Kernel %s\n%s" % (platform.release(), v)
+        if m:
+            try:
+                built = time.mktime(time.strptime("%s %s %s" % (m.group(2), m.group(3), m.group(4)), "%b %d %Y"))
+                age = (time.time() - built) / 86400
+                if age > 400:
+                    return R("warn", "The kernel (which includes the drivers) was built %d days ago." % age, raw, fixes("drivers"))
+                return R("pass", "Kernel %s built %d days ago." % (platform.release(), age), raw)
+            except ValueError:
+                pass
+        return R("info", "Kernel %s. Drivers ship with the kernel." % platform.release(), raw)
+    return R("info", "On macOS, drivers are updated together with macOS.")
+
+
+def _winget_table(out):
+    lines = [l.split("\r")[-1].rstrip() for l in out.splitlines()]
+    dash = next((i for i, l in enumerate(lines) if re.fullmatch(r"-{10,}", l.strip())), None)
+    if dash is None or dash == 0:
+        return []
+    hdr = lines[dash - 1]
+    starts = [m.start() for m in re.finditer(r"\S+", hdr)]
+    rows = []
+    for l in lines[dash + 1:]:
+        if not l.strip() or re.match(r"^\d+ ", l.strip()) and len(l.split()) < 6 and not l.startswith(" "):
+            break
+        cols = [l[a:b].strip() for a, b in zip(starts, starts[1:] + [None])]
+        if len(cols) >= 4 and cols[1]:
+            rows.append(cols)
+    return rows
+
+
+@check("appupdates", "App updates", "Installed apps with newer versions available.", group="health")
+def chk_appupdates():
+    if IS_WIN:
+        if not shutil.which("winget"):
+            return R("info", "winget isn't available, so app updates can't be checked (install 'App Installer' from the Microsoft Store).")
+        rc, out = run(["winget", "upgrade", "--include-unknown", "--accept-source-agreements", "--disable-interactivity"], 120)
+        rows = _winget_table(out)
+        if not rows:
+            if re.search(r"-{10,}", out) or rc == 0:
+                return R("pass", "All apps installed via winget-supported installers are up to date.", out[-1500:])
+            return R("skip", "Couldn't read winget output.", out[-1500:])
+        raw = "\n".join("%-45s %-20s -> %s" % (r[0][:45], r[2], r[3]) for r in rows)
+        return R("warn" if len(rows) >= 5 else "info", "%d app update(s) available: %s%s." % (len(rows), ", ".join(r[0] for r in rows[:4]), "…" if len(rows) > 4 else ""), raw, fixes("appupdates"))
+    if IS_LINUX:
+        items = []
+        if shutil.which("flatpak"):
+            items += ["flatpak: " + l for l in run(["flatpak", "remote-ls", "--updates", "--columns=application"], 60)[1].splitlines() if l.strip()]
+        if shutil.which("snap"):
+            items += ["snap: " + l.split()[0] for l in run(["snap", "refresh", "--list"], 60)[1].splitlines()[1:] if l.strip() and not l.startswith("All snaps")]
+        if not items:
+            return R("pass", "No Flatpak/Snap updates pending (system packages are covered by the OS updates check).")
+        return R("info", "%d Flatpak/Snap update(s) available." % len(items), "\n".join(items), fixes("appupdates"))
+    if shutil.which("brew"):
+        out = run(["brew", "outdated"], 90)[1]
+        items = [l for l in out.splitlines() if l.strip()]
+        if items:
+            return R("info", "%d Homebrew package(s) outdated." % len(items), out, fixes("appupdates"))
+        return R("pass", "Homebrew packages are up to date.")
+    return R("info", "Check App Store > Updates for app updates.")
+
+
+REMOTE_TOOLS = [("AnyDesk", r"anydesk"), ("TeamViewer", r"teamviewer"), ("RustDesk", r"rustdesk"), ("UltraViewer", r"ultraviewer"),
+                ("ScreenConnect / ConnectWise", r"screenconnect|connectwise control"), ("Splashtop", r"splashtop"), ("LogMeIn", r"logmein"),
+                ("GoTo Resolve / GoToAssist", r"gotoassist|goto ?resolve"), ("Supremo", r"supremo"), ("Ammyy Admin", r"ammyy"), ("AeroAdmin", r"aeroadmin"),
+                ("RemotePC", r"remotepc"), ("Zoho Assist", r"zoho ?assist|zohomeeting"), ("Chrome Remote Desktop", r"chrome remote desktop|remoting_host"),
+                ("DWService", r"dwagent|dwservice"), ("Radmin", r"radmin"), ("VNC server", r"realvnc|tightvnc|ultravnc|tigervnc|winvnc|vncserver|x11vnc|vino-server"),
+                ("Atera", r"atera"), ("NinjaOne", r"ninjarmm|ninjaone"), ("Action1", r"action1"), ("MeshCentral", r"meshagent|meshcentral"),
+                ("NetSupport", r"netsupport|client32\.exe"), ("Remote Utilities", r"remote utilities|rutserv|rfusclient"), ("SimpleHelp", r"simplehelp|simple-help"),
+                ("Parsec", r"parsec"), ("Kaseya", r"kaseya|agentmon"), ("N-able / Take Control", r"n-able|n-central|basupsrvc"), ("Tactical RMM", r"tacticalrmm|tacticalagent"),
+                ("GNOME Remote Desktop", r"gnome-remote-desktop")]
+
+
+@check("remotetools", "Remote-access tools", "AnyDesk, TeamViewer, ScreenConnect & co. (scammers' favourites), installed or running.", group="security")
+def chk_remotetools():
+    inst, procs, svcs, recent = [], [], [], []
+    if IS_WIN:
+        j, raw = ps(r'''
+$p='HKLM:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\*','HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\*'
+$apps=@(Get-ItemProperty $p -ErrorAction SilentlyContinue | Where-Object { $_.DisplayName } | ForEach-Object { [pscustomobject]@{n="$($_.DisplayName)"; v="$($_.DisplayVersion)"; d="$($_.InstallDate)"} })
+$procs=@(Get-Process | ForEach-Object { "$($_.ProcessName)" } | Sort-Object -Unique)
+$svcs=@(Get-CimInstance Win32_Service | ForEach-Object { "$($_.Name)|$($_.DisplayName)|$($_.State)" })
+[pscustomobject]@{apps=$apps; procs=$procs; svcs=$svcs} | ConvertTo-Json -Compress -Depth 3''', timeout=60)
+        if not j:
+            return R("skip", "Couldn't list installed software.", raw)
+        apps = aslist(j.get("apps"))
+        inst = ["%s %s" % (a["n"], a.get("v") or "") for a in apps]
+        procs = aslist(j.get("procs"))
+        svcs = aslist(j.get("svcs"))
+        cutoff = time.strftime("%Y%m%d", time.localtime(time.time() - 14 * 86400))
+        recent = sorted({"%s (%s)" % (a["n"], a["d"]) for a in apps if re.fullmatch(r"\d{8}", a.get("d") or "") and a["d"] >= cutoff})
+    else:
+        procs = [l.strip() for l in run(["ps", "-eo", "comm="] if IS_LINUX else ["ps", "-Aco", "comm="])[1].splitlines() if l.strip()]
+        if IS_MAC and os.path.isdir("/Applications"):
+            inst = os.listdir("/Applications")
+        for b in ("anydesk", "teamviewer", "rustdesk", "x11vnc", "dwagent", "meshagent"):
+            if shutil.which(b):
+                inst.append(b)
+    found = []
+    for name, rx in REMOTE_TOOLS:
+        r = re.compile(rx, re.I)
+        i = [x for x in inst if r.search(x)]
+        p = [x for x in procs if r.search(x)]
+        s = [x.split("|")[1] + " (" + x.split("|")[2] + ")" for x in svcs if r.search(x)]
+        if i or p or s:
+            found.append((name, bool(p or any("(Running)" in x for x in s)), i, p, s))
+    lines = []
+    for name, running, i, p, s in found:
+        lines.append("%s%s" % (name, "  [RUNNING]" if running else ""))
+        lines += ["   installed: " + x for x in i[:3]] + ["   process:   " + x for x in p[:3]] + ["   service:   " + x for x in s[:3]]
+    if recent:
+        lines += ["", "Installed in the last 14 days:"] + ["   " + x for x in recent[:30]]
+    raw = "\n".join(lines) or "None found."
+    if found:
+        names = ", ".join(n + (" (running)" if r else "") for n, r, *_ in found)
+        return R("warn", "Remote-access software found: %s. Fine if you use it, but a red flag if you don't remember installing it." % names, raw, fixes("remotetools"))
+    return R("pass", "No remote-access tools installed or running." + (" %d app(s) installed in the last 14 days (see raw output)." % len(recent) if recent else ""), raw)
+
+
+SUS_PATH = re.compile(r"\\(AppData\\Local\\Temp|Windows\\Temp|Users\\Public|Downloads)\\|\\AppData\\Roaming\\[^\\]+\.(exe|dll|vbs|js|ps1|bat|cmd)\b|\\Temp\\[^\\]+\.(exe|dll|vbs|js|ps1|bat|cmd)\b", re.I)
+MED_RX = re.compile(r"-w(indowstyle)?\s+h(idden)?\b|-ExecutionPolicy\s+Bypass.*-File\s+\S*\\(Temp|AppData|Users\\Public)\\", re.I)
+HIGH_RX = re.compile(r"-e(nc|ncodedcommand)?\s+[A-Za-z0-9+/=]{20,}|FromBase64String|DownloadString|DownloadFile|Invoke-WebRequest|\biwr\b|\biex\b|Invoke-Expression|"
+                     r"mshta(\.exe)?\s+(http|javascript|vbscript)|rundll32(\.exe)?\s+javascript|regsvr32.*/i:http|certutil.*-urlcache|"
+                     r"bitsadmin.*/transfer|(wscript|cscript)(\.exe)?\s+.*\\(Temp|Public|AppData)\\|curl\s.*\|\s*(ba)?sh|wget\s.*\|\s*(ba)?sh|base64\s+-d|/dev/tcp/|nc\s+-e", re.I)
+
+
+@check("persistence", "Autostart & persistence", "Malware-style autostart entries: Run keys, startup folder, scheduled tasks, services, WMI, cron, LaunchAgents.", group="security")
+def chk_persistence():
+    entries = []  # (source, name, cmd)
+    if IS_WIN:
+        j, raw = ps(r'''
+$out=New-Object System.Collections.ArrayList
+function Add($src,$name,$cmd){ [void]$out.Add([pscustomobject]@{src="$src"; name="$name"; cmd="$cmd"}) }
+foreach($k in 'HKLM:\Software\Microsoft\Windows\CurrentVersion\Run','HKLM:\Software\Microsoft\Windows\CurrentVersion\RunOnce','HKCU:\Software\Microsoft\Windows\CurrentVersion\Run','HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce','HKLM:\Software\WOW6432Node\Microsoft\Windows\CurrentVersion\Run'){
+  $p=Get-ItemProperty $k -ErrorAction SilentlyContinue
+  if($p){ $p.PSObject.Properties | Where-Object { $_.Name -notlike 'PS*' } | ForEach-Object { Add ('Registry '+$k) $_.Name $_.Value } } }
+foreach($d in "$env:APPDATA\Microsoft\Windows\Start Menu\Programs\Startup","$env:ProgramData\Microsoft\Windows\Start Menu\Programs\Startup"){
+  Get-ChildItem -LiteralPath $d -Force -ErrorAction SilentlyContinue | Where-Object { $_.Name -ne 'desktop.ini' } | ForEach-Object { Add 'Startup folder' $_.Name $_.FullName } }
+Get-ScheduledTask -ErrorAction SilentlyContinue | Where-Object { $_.TaskPath -notlike '\Microsoft\*' -and $_.State -ne 'Disabled' } | ForEach-Object { $t=$_; foreach($a in @($t.Actions)){ if($a.Execute){ Add 'Scheduled task' ($t.TaskPath+$t.TaskName) ("$($a.Execute) $($a.Arguments)") } } }
+Get-CimInstance Win32_Service -ErrorAction SilentlyContinue | Where-Object { $_.PathName -and $_.StartMode -ne 'Disabled' -and $_.PathName -notmatch '(?i)\\Windows\\(system32|SysWOW64|Microsoft\.NET|servicing|WinSxS)\\' } | ForEach-Object { Add 'Service' $_.Name $_.PathName }
+Get-CimInstance -Namespace root/subscription -ClassName CommandLineEventConsumer -ErrorAction SilentlyContinue | ForEach-Object { Add 'WMI consumer' $_.Name $_.CommandLineTemplate }
+Get-CimInstance -Namespace root/subscription -ClassName ActiveScriptEventConsumer -ErrorAction SilentlyContinue | ForEach-Object { Add 'WMI script consumer' $_.Name ("$($_.ScriptFileName) " + ("$($_.ScriptText)" -replace '\s+',' ')) }
+ConvertTo-Json -InputObject @($out.ToArray()) -Compress''', timeout=90)
+        entries = [(e["src"], e["name"], e["cmd"]) for e in aslist(j)]
+        if j is None and not entries:
+            return R("skip", "Couldn't enumerate autostart locations.", raw)
+    elif IS_LINUX:
+        pre = rd("/etc/ld.so.preload")
+        if pre:
+            entries.append(("/etc/ld.so.preload", "LD_PRELOAD", pre))
+        crons = [rd("/etc/crontab")] + [rd(os.path.join("/etc/cron.d", f)) for f in (os.listdir("/etc/cron.d") if os.path.isdir("/etc/cron.d") else [])]
+        crons.append(run(["crontab", "-l"])[1] if shutil.which("crontab") else "")
+        for c in crons:
+            for l in c.splitlines():
+                if l.strip() and not l.lstrip().startswith("#") and not re.match(r"^\s*\w+=", l):
+                    entries.append(("cron", l.split()[5] if len(l.split()) > 5 else "", l.strip()))
+        home = os.path.expanduser("~")
+        for d in ("/etc/systemd/system", os.path.join(home, ".config/systemd/user")):
+            for f in (os.listdir(d) if os.path.isdir(d) else []):
+                if f.endswith(".service") and os.path.isfile(os.path.join(d, f)):
+                    m = re.search(r"^ExecStart=(.+)$", rd(os.path.join(d, f)), re.M)
+                    if m:
+                        entries.append(("systemd " + d.replace(home, "~"), f, m.group(1)))
+        for f in (".bashrc", ".profile", ".bash_profile", ".zshrc"):
+            for l in rd(os.path.join(home, f)).splitlines():
+                if HIGH_RX.search(l):
+                    entries.append(("~/" + f, "shell startup", l.strip()))
+        ad = os.path.join(home, ".config/autostart")
+        for f in (os.listdir(ad) if os.path.isdir(ad) else []):
+            m = re.search(r"^Exec=(.+)$", rd(os.path.join(ad, f)), re.M)
+            entries.append(("autostart", f, m.group(1) if m else ""))
+        ak = rd(os.path.join(home, ".ssh/authorized_keys"))
+        if ak:
+            entries.append(("ssh authorized_keys", "%d key(s)" % len([l for l in ak.splitlines() if l.strip() and not l.startswith("#")]), "~/.ssh/authorized_keys"))
+    else:
+        import plistlib
+        for d in (os.path.expanduser("~/Library/LaunchAgents"), "/Library/LaunchAgents", "/Library/LaunchDaemons"):
+            for f in (os.listdir(d) if os.path.isdir(d) else []):
+                if f.startswith("com.apple."):
+                    continue
+                try:
+                    with open(os.path.join(d, f), "rb") as fh:
+                        pl = plistlib.load(fh)
+                    cmd = " ".join(pl.get("ProgramArguments") or [pl.get("Program") or ""])
+                except Exception:
+                    cmd = "(unreadable plist)"
+                entries.append((d.replace(os.path.expanduser("~"), "~"), f, cmd))
+    findings = []
+    for src, name, cmd in entries:
+        sev, why = None, ""
+        if HIGH_RX.search(cmd or ""):
+            sev, why = "high", "obfuscated/download-and-run command"
+        elif src.startswith("WMI") and not re.search(r"BVTConsumer|SCM Event Log Consumer", name or ""):
+            sev, why = "high", "WMI event consumer (rarely legitimate)"
+        elif src == "/etc/ld.so.preload":
+            sev, why = "high", "library injected into every process"
+        elif IS_WIN and SUS_PATH.search(cmd or ""):
+            sev, why = "medium", "runs from a temp/public/user-writable folder"
+        elif MED_RX.search(cmd or ""):
+            sev, why = "medium", "starts a hidden script window"
+        elif not IS_WIN and re.search(r"(^|\s)(/tmp/|/var/tmp/|/dev/shm/|/Users/Shared/)|/\.[^/\s]+/", cmd or ""):
+            sev, why = "medium", "runs from a temporary or hidden folder"
+        if sev:
+            findings.append((sev, src, name, cmd, why))
+    lines = ["%d autostart entries checked." % len(entries), ""]
+    if findings:
+        lines += ["FLAGGED:"] + ["  [%s] %s: %s\n         %s\n         (%s)" % (sv.upper(), sr, nm, (cm or "")[:300], wy) for sv, sr, nm, cm, wy in findings] + [""]
+    lines += ["All entries:"] + ["  %-28s %-40s %s" % (sr[:28], (nm or "")[:40], (cm or "")[:200]) for sr, nm, cm in entries]
+    raw = "\n".join(lines)
+    high = [f for f in findings if f[0] == "high"]
+    if high:
+        return R("fail", "%d high-risk autostart entr%s: %s." % (len(high), "y" if len(high) == 1 else "ies", "; ".join("%s (%s)" % (f[2], f[4]) for f in high[:3])), raw, fixes("persistence"))
+    if findings:
+        return R("warn", "%d autostart entr%s worth reviewing: %s." % (len(findings), "y" if len(findings) == 1 else "ies", "; ".join("%s (%s)" % (f[2], f[4]) for f in findings[:3])), raw, fixes("persistence"))
+    return R("pass", "No suspicious autostart entries among %d checked." % len(entries), raw)
+
+
+# --------------------------------------------------------------------------- event log browser (Tools)
+
+EVENT_NOTES = {
+    ("microsoft-windows-kernel-power", 41): "Unexpected shutdown/reboot (power loss, crash or forced power-off). Check BSOD/WHEA events around the same time.",
+    ("eventlog", 6008): "The previous shutdown was unexpected.",
+    ("microsoft-windows-wer-systemerrorreporting", 1001): "Blue screen (bugcheck). The message has the stop code; minidumps are in C:\\Windows\\Minidump.",
+    ("microsoft-windows-whea-logger", 17): "Corrected hardware error (often PCIe link/ASPM). Harmless if rare; update chipset drivers/BIOS if frequent.",
+    ("microsoft-windows-whea-logger", 18): "FATAL hardware error (CPU/RAM). Disable overclocks/XMP, test RAM, check temperatures.",
+    ("microsoft-windows-whea-logger", 19): "Corrected hardware error (CPU/cache). Usually instability: XMP/undervolt/overclock.",
+    ("microsoft-windows-whea-logger", 47): "Corrected memory error: RAM instability or failing module.",
+    ("disk", 7): "Bad block on a disk: the drive is failing. Back up now.",
+    ("disk", 51): "Error during paging operation: disk/cable/controller problem.",
+    ("disk", 153): "Disk I/O retried: early sign of a failing drive or bad cable.",
+    ("disk", 157): "Disk was surprise-removed (USB drive unplugged, or a drive dropping out).",
+    ("ntfs", 55): "File-system corruption found. Run chkdsk.",
+    ("microsoft-windows-ntfs", 55): "File-system corruption found. Run chkdsk.",
+    ("ntfs", 98): "Volume needs repair. Run chkdsk.",
+    ("microsoft-windows-ntfs", 98): "Volume needs repair. Run chkdsk.",
+    ("volmgr", 161): "Crash dump couldn't be written (often pagefile too small or disabled).",
+    ("service control manager", 7000): "A service failed to start.",
+    ("service control manager", 7001): "A service didn't start because a service it depends on failed.",
+    ("service control manager", 7009): "A service took too long to start (timeout). Usually harmless after a slow boot.",
+    ("service control manager", 7011): "A service didn't respond in time.",
+    ("service control manager", 7023): "A service stopped with an error.",
+    ("service control manager", 7031): "A service crashed and was restarted.",
+    ("service control manager", 7034): "A service terminated unexpectedly.",
+    ("microsoft-windows-distributedcom", 10016): "DCOM permission warning. Harmless noise and safe to ignore (Microsoft says so).",
+    ("microsoft-windows-distributedcom", 10010): "A DCOM server didn't register in time. Usually harmless.",
+    ("application error", 1000): "An application crashed. The message shows which program and module.",
+    ("application hang", 1002): "An application froze and was closed.",
+    (".net runtime", 1026): "A .NET application crashed with an unhandled exception.",
+    ("microsoft-windows-dns-client", 1014): "DNS lookup timed out. If frequent: DNS server problems (see the Network tab).",
+    ("tcpip", 4199): "IP address conflict: another device uses the same IP!",
+    ("microsoft-windows-tcpip", 4199): "IP address conflict: another device uses the same IP!",
+    ("schannel", 36887): "A TLS connection was rejected by the remote side. Usually harmless.",
+    ("schannel", 36874): "A TLS client offered no supported protocol. Usually harmless.",
+    ("microsoft-windows-windowsupdateclient", 20): "A Windows update failed to install.",
+    ("microsoft-windows-time-service", 129): "Time sync couldn't reach a time server.",
+    ("microsoft-windows-time-service", 134): "Time sync DNS resolution failed.",
+    ("display", 4101): "The display driver stopped responding and recovered (GPU driver crash/TDR).",
+    ("nvlddmkm", 13): "NVIDIA driver error: update/clean-reinstall the GPU driver, check GPU temps/overclock.",
+    ("nvlddmkm", 14): "NVIDIA driver error: update/clean-reinstall the GPU driver.",
+    ("nvlddmkm", 153): "NVIDIA GPU reset after a hang: driver, overclock, power or overheating.",
+    ("amdkmdag", 4101): "AMD GPU driver recovered from a hang.",
+    ("netwtw10", 5002): "Intel Wi-Fi driver error: update the Wi-Fi driver from Intel.",
+    ("netwtw14", 5002): "Intel Wi-Fi driver error: update the Wi-Fi driver from Intel.",
+    ("e1dexpress", 27): "Intel Ethernet link down: cable, port or switch problem.",
+    ("e2fexpress", 27): "Intel Ethernet link down: cable, port or switch problem.",
+    ("microsoft-windows-kernel-pnp", 219): "A driver failed to load for a device.",
+}
+
+
+def eventlog_events(days, job):
+    days = max(1, min(int(days or 7), 60))
+    yield {"type": "start", "job": job, "cmd": "Top recurring errors in the last %d day(s)" % days}
+    if IS_WIN:
+        j, raw = ps(r'''
+$s=(Get-Date).AddDays(-%d)
+$ev=@(Get-WinEvent -FilterHashtable @{LogName='System','Application';Level=1,2;StartTime=$s} -MaxEvents 4000 -ErrorAction SilentlyContinue)
+$g=@($ev | Group-Object ProviderName,Id | Sort-Object Count -Descending | Select-Object -First 40 | ForEach-Object { $e=$_.Group[0]; [pscustomobject]@{prov="$($e.ProviderName)"; id=[int]$e.Id; n=$_.Count; last=$e.TimeCreated.ToString('yyyy-MM-dd HH:mm'); lvl="$($e.LevelDisplayName)"; log="$($e.LogName)"; msg=("$($e.Message)" -split "`n")[0].Trim()} })
+ConvertTo-Json -InputObject $g -Compress -Depth 3''' % days, timeout=120)
+        groups = aslist(j)
+        if j is None:
+            yield {"type": "line", "text": "Couldn't read the event logs.\n" + (raw or "")[:500]}
+            yield {"type": "end", "code": 1}
+            return
+        total = sum(g["n"] for g in groups)
+        yield {"type": "line", "text": "%d error/critical events in %d groups (System + Application)\n" % (total, len(groups))}
+        for g in groups:
+            note = EVENT_NOTES.get(((g.get("prov") or "").lower(), g.get("id")))
+            yield {"type": "line", "text": "%5d×  %-48s id %-5s last %s  [%s, %s]" % (g["n"], (g.get("prov") or "")[:48], g.get("id"), g.get("last"), g.get("lvl"), g.get("log"))}
+            yield {"type": "line", "text": "        " + (g.get("msg") or "")[:220]}
+            if note:
+                yield {"type": "line", "text": "        → " + note}
+            yield {"type": "line", "text": ""}
+        if not groups:
+            yield {"type": "line", "text": "No errors. Clean log."}
+    elif IS_LINUX and shutil.which("journalctl"):
+        rc, out = run(["journalctl", "-p", "3", "--since", "-%dd" % days, "-o", "json", "--no-pager", "-q", "-n", "5000"], 90)
+        groups = {}
+        for line in out.splitlines():
+            try:
+                e = json.loads(line)
+            except ValueError:
+                continue
+            src = e.get("SYSLOG_IDENTIFIER") or e.get("_COMM") or "?"
+            msg = e.get("MESSAGE")
+            if isinstance(msg, list):
+                msg = bytes(msg).decode("utf-8", "replace")
+            key = (src, re.sub(r"\d+", "#", (msg or "")[:60]))
+            g = groups.setdefault(key, {"n": 0, "msg": msg, "last": 0, "src": src})
+            g["n"] += 1
+            g["last"] = max(g["last"], int(e.get("__REALTIME_TIMESTAMP", 0)) // 1000000)
+        if not groups and ("permission" in out.lower() or rc != 0):
+            yield {"type": "line", "text": "Can't read the system journal: " + NEED_ADMIN}
+        top = sorted(groups.values(), key=lambda g: -g["n"])[:40]
+        yield {"type": "line", "text": "%d error events in %d groups\n" % (sum(g["n"] for g in groups.values()), len(groups))}
+        for g in top:
+            yield {"type": "line", "text": "%5d×  %-30s last %s\n        %s\n" % (g["n"], g["src"][:30], time.strftime("%Y-%m-%d %H:%M", time.localtime(g["last"])), (g["msg"] or "")[:220])}
+    else:
+        yield {"type": "line", "text": "On macOS, use Console.app (Log Reports and Crash Reports) to browse errors."}
+    yield {"type": "end", "code": 0}
+
+
 CHECK_MAP = {c["id"]: c for c in CHECKS}
 
 
@@ -2583,6 +3032,11 @@ FIX_ACTIONS = {
     "apt_update": {
         "label": "Refresh package lists", "desc": "apt update / dnf makecache: fetches the latest list of available updates.",
         "linux": lambda: [["apt-get", "update"]] if shutil.which("apt-get") else [["dnf", "makecache"]], "admin": {"linux"},
+    },
+    "winget_all": {
+        "label": "Update all apps (winget)", "desc": "winget upgrade --all: updates every app that has a newer version. Some installers show their own prompts.",
+        "win": lambda: [["winget", "upgrade", "--all", "--include-unknown", "--accept-source-agreements", "--accept-package-agreements", "--silent", "--disable-interactivity"]],
+        "admin": set(), "long": True,
     },
     "open_wu": {"label": "Open Windows Update", "desc": "Opens the Windows Update settings page.", "win": lambda: [["cmd", "/c", "start", "", "ms-settings:windowsupdate"]], "admin": set()},
     "open_devmgr": {"label": "Open Device Manager", "desc": "Opens Device Manager to fix flagged devices.", "win": lambda: [["cmd", "/c", "start", "", "devmgmt.msc"]], "admin": set()},
@@ -3710,6 +4164,8 @@ def tool_events(body, job):
         return proc_events(cmd, job)
     if tool == "http":
         return http_events((body.get("target") or "").strip(), job)
+    if tool == "eventlog":
+        return eventlog_events(o.get("days") or 7, job)
     host = clean_host(body.get("target"))
     if tool == "ping":
         n = max(1, min(int(o.get("count") or 4), 100))

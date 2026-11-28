@@ -38,6 +38,7 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 **Device:** checks this computer's health and security.
 - Health: system overview with pending restarts, RAM and CPU (with the top processes), disk space, disk health via SMART (wear, temperature, errors), battery wear, devices with driver problems, crashes from the last 14 days (blue screens, WHEA hardware errors, unexpected shutdowns, disk errors, app crashes) and startup programs.
 - Security: firewall, antivirus (real-time protection, definition age, detections), disk encryption (BitLocker / LUKS / FileVault), OS update age, services exposed to the network, and hardening (RDP, UAC, SMBv1, Secure Boot, Guest account, SSH config, UID-0 accounts). It also gives a security score out of 100.
+- Also checks temperatures and fans (ACPI zones, Linux hwmon, NVIDIA GPUs, Mac throttling), driver age (old network/GPU/storage drivers), app updates (winget, Flatpak/Snap, Homebrew) with a one-click "update all", **remote-access tools** (AnyDesk, TeamViewer, ScreenConnect and about 25 others, installed or running, plus apps installed in the last 14 days), and **autostart/persistence** (Run keys, startup folder, scheduled tasks, services, WMI consumers, cron, systemd, LD_PRELOAD, LaunchAgents) with malware-pattern detection.
 - Run it as admin for SMART wear and temperature, the full event and kernel logs, and SMBv1 detection.
 
 **One-click fixes:** failing checks offer repair buttons that run the fix and then re-check. Click once to arm and again to confirm. All fixes are also in **Tools > Quick fixes**.
@@ -49,7 +50,7 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 
 **Support bundle** (top-right button): runs any checks that haven't run yet, then saves a single self-contained HTML report with network diagnostics, device health and security, the monitor graph and incidents, and the last nmap scan. Attach it to a ticket or send it to whoever is fixing the machine. It contains local IPs and system details, so share it only with people you trust.
 
-**Tools:** ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
+**Tools:** event log browser (top recurring errors grouped, with explanations of what common event IDs mean), ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
 
 **Nmap:** form-based nmap with 11 presets (ping sweep, quick, full, intense, UDP, vuln scripts, SMB, web enumeration…), a live command preview, a progress bar, a parsed results view (hosts, ports, versions, OS guess, NSE script output, risk notes on dangerous open ports), raw output, a readable HTML report, XML download, and session history.
 

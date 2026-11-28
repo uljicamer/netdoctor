@@ -102,6 +102,7 @@ const CHECK_FIXES = {
   devices: [["open_devmgr"]],
   crashes: [["sfc", /blue screen|hardware|panic/i], ["dism", /blue screen|hardware/i], ["chkdsk", /disk/i]],
   startup: [["open_startup"]],
+  appupdates: [["winget_all"]],
   firewall: [["firewall_on"]],
   antivirus: [["defender_update", /out of date|No antivirus|not/i], ["defender_scan", /threat|detection|No antivirus/i]],
   updates: [["open_wu"], ["apt_update"]],
@@ -317,7 +318,7 @@ const DEV = Suite({
     return [
       ["Model", d("sysinfo").model], ["OS", d("sysinfo").os], ["CPU", d("sysinfo").cpu], ["RAM", d("sysinfo").ram_h],
       ["Uptime", d("sysinfo").uptime_h], ["RAM used", d("memory").used_pct != null ? d("memory").used_pct + "%" : null],
-      ["System drive free", d("disks").system_free], ["Battery health", d("battery").health != null ? d("battery").health + "%" : null],
+      ["System drive free", d("disks").system_free], ["Hottest sensor", d("temps").max_c != null ? Math.round(d("temps").max_c) + " °C" : null], ["Battery health", d("battery").health != null ? d("battery").health + "%" : null],
       ["Security score", sc != null ? sc + " / 100" : null],
     ];
   },
@@ -645,6 +646,8 @@ const TOOLS = {
            <label class="field"><span>Timeout (s)</span><input id="o-timeout" type="number" step="0.5" min="0.5" max="10" value="2"></label>` },
   http: { label: "URL", ph: "https://example.com", hint: "Follows redirects hop by hop, shows status codes, key headers, and TLS certificate details.", opts: "" },
   arp: { label: "", ph: "", hint: "Devices this machine has recently talked to on the local network (IP ↔ MAC). Run an nmap ping sweep first to populate it.", opts: "", noTarget: true },
+  eventlog: { label: "", ph: "", noTarget: true, hint: "The most frequent errors in the Windows event log (or Linux journal), grouped and explained. Recurring errors are the ones worth fixing.",
+    opts: `<label class="field"><span>Last days</span><select id="o-days"><option>1</option><option selected>7</option><option>14</option><option>30</option></select></label>` },
 };
 let toolJob = null;
 
@@ -670,7 +673,7 @@ async function runTool() {
   const tool = $("#tool-sel").value;
   const val = id => $(id)?.value;
   const body = { tool, target: $("#tool-target").value.trim(),
-    opts: { count: val("#o-count"), hops: val("#o-hops"), type: val("#o-type"), server: val("#o-server"), ports: val("#o-ports"), timeout: val("#o-timeout") } };
+    opts: { days: val("#o-days"), count: val("#o-count"), hops: val("#o-hops"), type: val("#o-type"), server: val("#o-server"), ports: val("#o-ports"), timeout: val("#o-timeout") } };
   if (!TOOLS[tool].noTarget && !body.target) { $("#tool-target").focus(); return toast("Enter a target"); }
   const out = $("#tool-out");
   out.textContent = "";
