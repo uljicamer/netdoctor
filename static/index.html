@@ -431,10 +431,10 @@
     </div>
     <div class="group-head"><h3>Updates</h3><span class="spacer"></span><button class="btn small" id="set-upd-check">Check for updates</button></div>
     <div class="panel settings-box">
-      <p class="muted small" style="margin-top:0">The repo is private, so the .exe and ZIP installs need a token to download updates: GitHub → Settings → Developer settings → <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained tokens</a> → only this repository → Repository permissions → <b>Contents: Read-only</b>. A <code>git clone</code> install uses your normal git login instead.</p>
+      <p class="muted small" style="margin-top:0">Updates come from the repository below. A GitHub token is only needed if you point it at a <b>private</b> fork: GitHub → Settings → Developer settings → <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained tokens</a> → only that repository → <b>Contents: Read-only</b>. <code>git clone</code> installs use your normal git login.</p>
       <div class="key-grid">
         <label class="field"><span>Repository</span><input id="upd-repo" placeholder="owner/name" spellcheck="false"></label>
-        <label class="field"><span>GitHub token</span><input id="upd-token" type="password" autocomplete="off"></label>
+        <label class="field"><span>GitHub token (optional)</span><input id="upd-token" type="password" autocomplete="off"></label>
       </div>
       <div class="actions"><span class="spacer"></span><button id="upd-save" class="btn primary">Save</button></div>
     </div>

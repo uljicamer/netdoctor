@@ -4035,7 +4035,7 @@ def lan_update(netid, key, label=None, forget=False):
 # --------------------------------------------------------------------------- threat intel: IOC checker + CVE lookup
 
 API_KEYS = {"virustotal": "VirusTotal", "abuseipdb": "AbuseIPDB", "abusech": "abuse.ch (ThreatFox, URLhaus, MalwareBazaar)", "nvd": "NVD (CVE lookups, optional)",
-            "github": "GitHub token (updates from a private repo)"}
+            "github": "GitHub token (only for updates from a private fork)"}
 
 
 class RateLimit:
@@ -4696,8 +4696,8 @@ def _gh_err(status, what):
     if status in (401, 403):
         return "GitHub refused access (token missing, expired or without access to %s)." % what
     if status == 404:
-        return ("Couldn't see %s. It's private, so add a GitHub token in the update settings "
-                "(fine-grained token, read-only access to Contents on this repo), or make the repo public." % what)
+        return ("Couldn't find %s. Check the repository name in Settings → Updates; if it's a private repo, "
+                "add a GitHub token there (fine-grained, Contents: Read-only)." % what)
     return "GitHub API error HTTP %s." % status
 
 

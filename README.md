@@ -1,5 +1,9 @@
 # NetDoctor
 
+[![Build](https://github.com/uljicamer/netdoctor/actions/workflows/build.yml/badge.svg)](https://github.com/uljicamer/netdoctor/actions/workflows/build.yml)
+[![Latest release](https://img.shields.io/github/v/release/uljicamer/netdoctor?label=download)](https://github.com/uljicamer/netdoctor/releases/latest)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
+
 Local network troubleshooting tool with a web GUI. Pure Python standard library, so there's nothing to `pip install`.
 
 ## Run
@@ -112,4 +116,19 @@ Click **Update** in the top-right corner. A green dot means a newer version is a
 | Downloaded source ZIP | downloads the latest code from GitHub and replaces the program files (your `netdoctor-data` is never touched) |
 | `NetDoctor.exe` / `netdoctor-linux` | downloads the latest Release build and swaps the running program |
 
-Because the repo is private, the ZIP and .exe installs need a GitHub token: GitHub → Settings → Developer settings → Fine-grained tokens → only this repository → **Contents: Read-only**. Paste it under Update → Repository & GitHub token. If the repo is ever made public, no token is needed.
+No setup needed: the repo is public. A GitHub token (Settings → Updates) is only needed if you point the updater at a private fork.
+
+## Download
+
+Grab the latest build from [Releases](https://github.com/uljicamer/netdoctor/releases/latest):
+- **Windows:** `NetDoctor-windows.zip`. Unzip and run `NetDoctor.exe`, or `Run as admin.bat` for full results. The exe isn't code-signed, so SmartScreen may warn: More info → Run anyway.
+- **Linux:** `netdoctor-linux`. Run `chmod +x netdoctor-linux && sudo ./netdoctor-linux`.
+- **From source (any OS, Python 3.9+):** `git clone https://github.com/uljicamer/netdoctor && cd netdoctor && python3 netdoctor.py`
+
+## Responsible use
+
+NetDoctor includes network and port scanning. Only scan networks and devices you own or have explicit permission to test. Unauthorized scanning can be illegal. The authors take no responsibility for misuse.
+
+## License
+
+[MIT](LICENSE) © 2026 Amer Uljić

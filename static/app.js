@@ -511,7 +511,7 @@ function lanRender(v) {
   $$("#lan-table tr[data-key]").forEach(tr => {
     const key = tr.dataset.key, d = v.devices.find(x => x.key === key);
     $(".lbl-btn", tr).onclick = () => {
-      const cell = $(".lbl-cell", tr); cell.innerHTML = `<input class="lbl-edit" maxlength="60" value="${esc(d.label || "")}" placeholder="e.g. Amer's phone">`;
+      const cell = $(".lbl-cell", tr); cell.innerHTML = `<input class="lbl-edit" maxlength="60" value="${esc(d.label || "")}" placeholder="e.g. Living room TV">`;
       const inp = $("input", cell); inp.focus();
       const save = async () => { try { lanRender(await api("/api/lan/update", { netid: v.netid, key, label: inp.value })); } catch (e) { toast(e.message); } };
       inp.onkeydown = e => { if (e.key === "Enter") save(); if (e.key === "Escape") lanRender(LAN.view); };
