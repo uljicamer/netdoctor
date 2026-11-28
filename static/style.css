@@ -239,3 +239,17 @@ td.mono { font-family: var(--mono); }
 .group-head h3 { margin: 0; font-size: 13px; text-transform: uppercase; letter-spacing: .8px; color: var(--muted); }
 .group-head span { display: flex; gap: 6px; }
 #dev-admin-note { margin-bottom: 14px; }
+
+/* one-click fixes */
+.fix-bar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 2px 0 12px; padding: 10px 12px; background: rgba(61,220,151,.05); border: 1px solid rgba(61,220,151,.25); border-radius: 8px; }
+.fix-lbl { font-size: 11px; text-transform: uppercase; letter-spacing: .6px; color: var(--accent); font-weight: 700; margin-right: 4px; }
+.fix-btn { border-color: rgba(61,220,151,.4); }
+.fix-btn.armed, .qf .btn.armed { background: var(--warn); color: #2a1a00; border-color: var(--warn); }
+.fix-out { min-height: 0; max-height: 260px; margin-bottom: 12px; }
+.console .ok-line { color: var(--pass); }
+.qf-wrap { margin: 0 0 14px; padding: 10px 14px; }
+.qf-wrap summary { cursor: pointer; }
+.qf-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(250px, 1fr)); gap: 10px; margin-top: 12px; }
+.qf { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; background: var(--bg2); border: 1px solid var(--line); border-radius: 8px; }
+.qf .btn { align-self: flex-start; margin-top: auto; }
+.tag { font-size: 10px; text-transform: uppercase; letter-spacing: .5px; padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line); color: var(--muted); margin-left: 4px; }

@@ -1983,6 +1983,276 @@ def run_check(cid):
     return r
 
 
+# --------------------------------------------------------------------------- one-click fixes
+
+def PSE(script):
+    """PowerShell via -EncodedCommand (no quoting problems)."""
+    enc = base64.b64encode(("$ProgressPreference='SilentlyContinue';" + script).encode("utf-16-le")).decode()
+    return ["powershell", "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-EncodedCommand", enc]
+
+
+def psq(s):
+    return "'" + (s or "").replace("'", "''") + "'"
+
+
+def _win_alias():
+    a = CTX.get("win_alias") or win_iface_alias()
+    CTX["win_alias"] = a
+    return a
+
+
+def _nm_conn():
+    ctx_base()
+    rc, out = run(["nmcli", "-t", "-f", "NAME,DEVICE", "connection", "show", "--active"])
+    if rc != 0:
+        return None
+    conns = []
+    for l in out.splitlines():
+        parts = re.split(r"(?<!\\):", l)
+        if len(parts) >= 2:
+            conns.append((parts[0].replace("\\:", ":"), parts[1]))
+    for n, d in conns:
+        if d and d == CTX.get("iface"):
+            return n
+    for n, d in conns:
+        if d and d != "lo":
+            return n
+    return None
+
+
+def _mac_service():
+    ctx_base()
+    iface = CTX.get("iface") or "en0"
+    out = run(["networksetup", "-listnetworkserviceorder"])[1]
+    m = re.search(r"\(\d+\)\s*([^\n]+)\n\(Hardware Port: [^,]+, Device: %s\)" % re.escape(iface), out)
+    return m.group(1).strip() if m else "Wi-Fi"
+
+
+class FixError(Exception):
+    pass
+
+
+def _need(v, what):
+    if not v:
+        raise FixError("Couldn't determine the %s." % what)
+    return v
+
+
+def _steps_linux_clean():
+    if shutil.which("apt-get"):
+        s = [["apt-get", "autoremove", "-y", "--purge"], ["apt-get", "clean"]]
+    elif shutil.which("dnf"):
+        s = [["dnf", "autoremove", "-y"], ["dnf", "clean", "all"]]
+    else:
+        s = []
+    if shutil.which("journalctl"):
+        s.append(["journalctl", "--vacuum-size=200M"])
+    return s
+
+
+WIN_CLEAN_TEMP = r'''
+$c=(Get-Date).AddDays(-1); $tot=0; $n=0
+foreach($d in @($env:TEMP, "$env:SystemRoot\Temp")){
+  Get-ChildItem -LiteralPath $d -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.LastWriteTime -lt $c } | ForEach-Object {
+    $s=$_.Length; try { Remove-Item -LiteralPath $_.FullName -Force -ErrorAction Stop; $tot+=$s; $n++ } catch {} } }
+"Deleted {0} temporary files older than 1 day, freed {1:N0} MB." -f $n, ($tot/1MB)
+'''
+
+# Each fix: label, desc, per-OS steps (callable -> list of argv lists), admin per OS, flags.
+FIX_ACTIONS = {
+    "flush_dns": {
+        "label": "Flush DNS cache", "desc": "Clears cached DNS answers (fixes stale/wrong lookups).",
+        "win": lambda: [["ipconfig", "/flushdns"]],
+        "linux": lambda: [["resolvectl", "flush-caches"] if shutil.which("resolvectl") else ["systemd-resolve", "--flush-caches"]],
+        "mac": lambda: [["dscacheutil", "-flushcache"], ["killall", "-HUP", "mDNSResponder"]],
+        "admin": {"linux", "mac"},
+    },
+    "renew_dhcp": {
+        "label": "Renew IP address (DHCP)", "desc": "Releases and re-requests the IP address from the router. Connection drops for a few seconds.",
+        "win": lambda: [["ipconfig", "/release"], ["ipconfig", "/renew"]],
+        "linux": lambda: [["nmcli", "connection", "up", "id", _need(_nm_conn(), "active connection")]],
+        "mac": lambda: [["ipconfig", "set", _need(CTX.get("iface") or "en0", "interface"), "DHCP"]],
+        "admin": {"mac"},
+    },
+    "restart_adapter": {
+        "label": "Restart network adapter", "desc": "Turns the active adapter off and on again.",
+        "win": lambda: [PSE("Restart-NetAdapter -Name %s -Confirm:$false; 'Adapter restarted.'" % psq(_need(_win_alias(), "adapter name")))],
+        "linux": lambda: (lambda i: [["nmcli", "device", "disconnect", i], ["nmcli", "device", "connect", i]])(_need((ctx_base(), CTX.get("iface"))[1], "interface")),
+        "admin": {"win"},
+    },
+    "reset_stack": {
+        "label": "Reset network stack", "desc": "Resets Winsock and TCP/IP settings to defaults. Requires a restart afterwards.",
+        "win": lambda: [["netsh", "winsock", "reset"], ["netsh", "int", "ip", "reset"]],
+        "admin": {"win"}, "warn": "Removes custom TCP/IP settings (static IPs, some VPN/LSP hooks). Restart the PC afterwards.",
+    },
+    "dns_public": {
+        "label": "Switch DNS to 1.1.1.1 / 8.8.8.8", "desc": "Uses Cloudflare and Google DNS instead of the router's.",
+        "win": lambda: [PSE("Set-DnsClientServerAddress -InterfaceAlias %s -ServerAddresses 1.1.1.1,8.8.8.8; Clear-DnsClientCache; 'DNS set to 1.1.1.1, 8.8.8.8'" % psq(_need(_win_alias(), "adapter name")))],
+        "linux": lambda: (lambda c: [["nmcli", "connection", "modify", c, "ipv4.dns", "1.1.1.1 8.8.8.8", "ipv4.ignore-auto-dns", "yes"], ["nmcli", "connection", "up", "id", c]])(_need(_nm_conn(), "active connection")),
+        "mac": lambda: [["networksetup", "-setdnsservers", _mac_service(), "1.1.1.1", "8.8.8.8"]],
+        "admin": {"win", "mac"},
+    },
+    "dns_auto": {
+        "label": "Revert DNS to automatic", "desc": "Goes back to the DNS servers the router hands out.",
+        "win": lambda: [PSE("Set-DnsClientServerAddress -InterfaceAlias %s -ResetServerAddresses; Clear-DnsClientCache; 'DNS reset to automatic'" % psq(_need(_win_alias(), "adapter name")))],
+        "linux": lambda: (lambda c: [["nmcli", "connection", "modify", c, "ipv4.dns", "", "ipv4.ignore-auto-dns", "no"], ["nmcli", "connection", "up", "id", c]])(_need(_nm_conn(), "active connection")),
+        "mac": lambda: [["networksetup", "-setdnsservers", _mac_service(), "empty"]],
+        "admin": {"win", "mac"},
+    },
+    "sync_clock": {
+        "label": "Sync system clock", "desc": "Forces a time sync with the internet time servers.",
+        "win": lambda: [PSE("Start-Service w32time -ErrorAction SilentlyContinue; w32tm /resync /force")],
+        "linux": lambda: [["timedatectl", "set-ntp", "true"]] + ([["systemctl", "restart", "systemd-timesyncd"]] if os.path.exists("/lib/systemd/systemd-timesyncd") or os.path.exists("/usr/lib/systemd/systemd-timesyncd") else []),
+        "mac": lambda: [["sntp", "-sS", "time.apple.com"]],
+        "admin": {"win", "linux", "mac"},
+    },
+    "firewall_on": {
+        "label": "Turn firewall on", "desc": "Enables the system firewall for all network profiles.",
+        "win": lambda: [["netsh", "advfirewall", "set", "allprofiles", "state", "on"]],
+        "linux": lambda: [["ufw", "--force", "enable"]] if shutil.which("ufw") else [["systemctl", "enable", "--now", "firewalld"]],
+        "mac": lambda: [["/usr/libexec/ApplicationFirewall/socketfilterfw", "--setglobalstate", "on"]],
+        "admin": {"win", "linux", "mac"},
+    },
+    "defender_update": {
+        "label": "Update Defender definitions", "desc": "Downloads the latest Microsoft Defender malware definitions.",
+        "win": lambda: [PSE("Update-MpSignature; $s=Get-MpComputerStatus; 'Definitions: ' + $s.AntivirusSignatureVersion + ' (' + $s.AntivirusSignatureLastUpdated + ')'")],
+        "admin": {"win"},
+    },
+    "defender_scan": {
+        "label": "Defender quick scan", "desc": "Runs a Microsoft Defender quick scan (a few minutes).",
+        "win": lambda: [PSE("Start-MpScan -ScanType QuickScan; 'Quick scan finished.'; $t=@(Get-MpThreat); if($t.Count){ $t | Select-Object ThreatName,IsActive | Format-Table -AutoSize | Out-String } else { 'No threats found.' }")],
+        "admin": {"win"}, "long": True,
+    },
+    "sfc": {
+        "label": "Repair system files (SFC)", "desc": "sfc /scannow: checks and repairs protected Windows files (10–20 min).",
+        "win": lambda: [["sfc", "/scannow"]], "admin": {"win"}, "long": True, "utf16": True,
+    },
+    "dism": {
+        "label": "Repair Windows image (DISM)", "desc": "DISM RestoreHealth: repairs the component store SFC repairs from (10–30 min, needs internet).",
+        "win": lambda: [["DISM", "/Online", "/Cleanup-Image", "/RestoreHealth"]], "admin": {"win"}, "long": True,
+    },
+    "chkdsk": {
+        "label": "Scan system drive (chkdsk)", "desc": "Online file-system scan of the system drive. Read-only, no reboot.",
+        "win": lambda: [["chkdsk", os.environ.get("SystemDrive") or "C:", "/scan"]], "admin": {"win"}, "long": True,
+    },
+    "smb1_off": {
+        "label": "Disable SMBv1", "desc": "Removes the obsolete SMBv1 protocol (WannaCry/EternalBlue).",
+        "win": lambda: [PSE("Disable-WindowsOptionalFeature -Online -FeatureName SMB1Protocol -NoRestart | Out-String; 'SMBv1 disabled. Restart to complete.'")],
+        "admin": {"win"}, "warn": "Very old NAS boxes/printers that only speak SMBv1 will stop working with this PC.",
+    },
+    "clean_temp": {
+        "label": "Delete temp files", "desc": "Deletes temporary files older than 1 day from the user and Windows temp folders.",
+        "win": lambda: [PSE(WIN_CLEAN_TEMP)], "admin": set(),
+    },
+    "component_cleanup": {
+        "label": "Clean up old Windows updates", "desc": "DISM StartComponentCleanup: removes superseded update files (can free several GB).",
+        "win": lambda: [["Dism", "/Online", "/Cleanup-Image", "/StartComponentCleanup"]], "admin": {"win"}, "long": True,
+    },
+    "clean_linux": {
+        "label": "Clean package cache & logs", "desc": "Removes unused packages, clears the package cache and trims the journal to 200 MB.",
+        "linux": _steps_linux_clean, "admin": {"linux"},
+    },
+    "apt_update": {
+        "label": "Refresh package lists", "desc": "apt update / dnf makecache: fetches the latest list of available updates.",
+        "linux": lambda: [["apt-get", "update"]] if shutil.which("apt-get") else [["dnf", "makecache"]], "admin": {"linux"},
+    },
+    "open_wu": {"label": "Open Windows Update", "desc": "Opens the Windows Update settings page.", "win": lambda: [["cmd", "/c", "start", "", "ms-settings:windowsupdate"]], "admin": set()},
+    "open_devmgr": {"label": "Open Device Manager", "desc": "Opens Device Manager to fix flagged devices.", "win": lambda: [["cmd", "/c", "start", "", "devmgmt.msc"]], "admin": set()},
+    "open_startup": {"label": "Open Startup apps", "desc": "Opens the startup apps settings page.", "win": lambda: [["cmd", "/c", "start", "", "ms-settings:startupapps"]], "admin": set()},
+}
+
+
+_has = lambda *tools: (lambda: any(shutil.which(t) for t in tools))
+FIX_AVAIL = {  # linux-only availability checks: hide fixes whose tools aren't installed
+    "flush_dns": _has("resolvectl", "systemd-resolve"),
+    "renew_dhcp": _has("nmcli"), "restart_adapter": _has("nmcli"), "dns_public": _has("nmcli"), "dns_auto": _has("nmcli"),
+    "sync_clock": _has("timedatectl"), "firewall_on": _has("ufw", "firewall-cmd"),
+    "clean_linux": _has("apt-get", "dnf", "journalctl"), "apt_update": _has("apt-get", "dnf"),
+}
+
+
+def fixes_available():
+    out = []
+    for fid, f in FIX_ACTIONS.items():
+        if OSKEY == "linux" and fid in FIX_AVAIL and not FIX_AVAIL[fid]():
+            continue
+        if OSKEY in f:
+            out.append({"id": fid, "label": f["label"], "desc": f["desc"], "admin": OSKEY in f.get("admin", set()),
+                        "long": bool(f.get("long")), "warn": f.get("warn")})
+    return out
+
+
+def _chunk_lines(p, utf16=False):
+    """Yield (text, is_cr) from a process, splitting on \\r and \\n (progress bars), handling UTF-16 output (sfc)."""
+    import codecs
+    dec = codecs.getincrementaldecoder("utf-16-le" if utf16 else "utf-8")(errors="replace")
+    buf = ""
+    fallback = False
+    while True:
+        chunk = p.stdout.read1(4096) if hasattr(p.stdout, "read1") else p.stdout.read(4096)
+        if not chunk:
+            break
+        if not utf16 and not fallback:
+            try:
+                chunk.decode("utf-8")
+            except UnicodeDecodeError:
+                fallback = True
+                dec = codecs.getincrementaldecoder(OEM)(errors="replace")
+        buf += dec.decode(chunk).replace("\x00", "").replace("﻿", "")
+        while True:
+            m = re.search(r"\r\n|\r|\n", buf)
+            if not m:
+                break
+            line, sep = buf[:m.start()], m.group()
+            buf = buf[m.end():]
+            yield line, sep == "\r"
+    buf += dec.decode(b"", final=True)
+    if buf.strip():
+        yield buf, False
+
+
+def fix_events(fid, job):
+    f = FIX_ACTIONS.get(fid)
+    if not f or OSKEY not in f or (OSKEY == "linux" and fid in FIX_AVAIL and not FIX_AVAIL[fid]()):
+        raise ValueError("This fix isn't available on this system.")
+    if OSKEY in f.get("admin", set()) and not is_admin():
+        raise ValueError("'%s' needs admin rights. Restart NetDoctor as administrator (or with sudo)." % f["label"])
+    try:
+        steps = f[OSKEY]()
+    except FixError as e:
+        raise ValueError(str(e))
+    yield {"type": "start", "job": job, "cmd": f["label"]}
+    code = 0
+    for cmd in steps:
+        if job in STOPPED:
+            break
+        shown = "powershell (script)" if "-EncodedCommand" in cmd else cmd_str(cmd)
+        yield {"type": "line", "text": "$ " + shown, "sys": True}
+        try:
+            p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, **popen_kw())
+        except FileNotFoundError:
+            yield {"type": "line", "text": "%s: not found on this system." % cmd[0]}
+            code = 127
+            continue
+        JOBS[job] = p
+        try:
+            last = None
+            for text, cr in _chunk_lines(p, f.get("utf16", False)):
+                if not text.strip() or text == last:
+                    continue
+                last = text
+                yield {"type": "line", "text": text, "cr": cr}
+            p.wait()
+            code = p.returncode or code
+            if p.returncode:
+                yield {"type": "line", "text": "[exit code %s]" % p.returncode, "sys": True}
+        finally:
+            if p.poll() is None:
+                p.kill()
+            JOBS.pop(job, None)
+    yield {"type": "end", "code": code, "stopped": job in STOPPED}
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -2427,6 +2697,8 @@ class Handler(BaseHTTPRequestHandler):
                 "hostname": socket.gethostname(), "python": platform.python_version(),
                 "admin": is_admin(), "nmap": nmap_version(), "subnet": local_subnet(), "version": VERSION,
             })
+        if path == "/api/fixes":
+            return self._json(fixes_available())
         if path == "/api/checks":
             return self._json([{k: c[k] for k in ("id", "name", "desc", "group")} for c in CHECKS])
         m = re.match(r"^/api/nmap/xml/([\w-]+)$", path)
@@ -2466,6 +2738,9 @@ class Handler(BaseHTTPRequestHandler):
                 build_nmap(body)
                 job = uuid.uuid4().hex[:12]
                 return self._stream(nmap_events(body, job))
+            if path == "/api/fix":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(fix_events(str(body.get("id")), job))
             if path == "/api/stop":
                 job = body.get("job")
                 p = JOBS.get(job)

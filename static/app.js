@@ -86,13 +86,79 @@ async function loadInfo() {
   }
 }
 
+// ---------------------------------------------------------------- one-click fixes
+let FIXES = {};
+// Which fixes to offer on which failing check (optionally only when the summary matches).
+const CHECK_FIXES = {
+  interfaces: [["renew_dhcp"], ["restart_adapter"], ["reset_stack"]],
+  gateway: [["restart_adapter"], ["renew_dhcp"]],
+  internet: [["restart_adapter"], ["renew_dhcp"]],
+  dns: [["flush_dns"], ["dns_public"]],
+  https: [["sync_clock", /certificate|TLS/i]],
+  clock: [["sync_clock"]],
+  disks: [["clean_temp"], ["component_cleanup"], ["clean_linux"]],
+  smart: [["chkdsk"]],
+  devices: [["open_devmgr"]],
+  crashes: [["sfc", /blue screen|hardware|panic/i], ["dism", /blue screen|hardware/i], ["chkdsk", /disk/i]],
+  startup: [["open_startup"]],
+  firewall: [["firewall_on"]],
+  antivirus: [["defender_update", /out of date|No antivirus|not/i], ["defender_scan", /threat|detection|No antivirus/i]],
+  updates: [["open_wu"], ["apt_update"]],
+  hardening: [["smb1_off", /SMBv1/]],
+};
+
+function fixButton(fid, onDone) {
+  const f = FIXES[fid]; if (!f) return null;
+  const b = document.createElement("button");
+  b.className = "btn small fix-btn";
+  b.textContent = (f.admin && !INFO.admin ? "🔒 " : "⚡ ") + f.label;
+  b.title = f.desc + (f.warn ? "\n\n⚠ " + f.warn : "") + (f.long ? "\n\nTakes a while." : "") + (f.admin && !INFO.admin ? "\n\nNeeds admin: restart NetDoctor as administrator / with sudo." : "");
+  if (f.admin && !INFO.admin) { b.disabled = true; return b; }
+  let armed = null;
+  b.onclick = async e => {
+    e.stopPropagation();
+    if (!armed) {  // two-step confirm, no browser dialogs
+      b.classList.add("armed"); b.textContent = "Click again to run: " + f.label + (f.warn ? " ⚠" : "");
+      const orig = b.textContent;
+      armed = setTimeout(() => { armed = null; b.classList.remove("armed"); b.textContent = orig; }, 5000);
+      return;
+    }
+    clearTimeout(armed); armed = null; b.classList.remove("armed");
+    b.textContent = b.closest(".qf") ? "Run" : "⚡ " + f.label;
+    await onDone(fid);
+  };
+  return b;
+}
+
+async function runFix(fid, pre, setBusy) {
+  pre.classList.remove("hidden");
+  pre.textContent = "";
+  setBusy?.(true);
+  let lastCr = false, ok = false;
+  const put = (text, cls, cr) => {
+    if (lastCr && pre.lastChild) pre.removeChild(pre.lastChild);
+    const s = document.createElement("span"); if (cls) s.className = cls; s.textContent = text + "\n"; pre.appendChild(s);
+    lastCr = !!cr; pre.scrollTop = pre.scrollHeight;
+  };
+  try {
+    await stream("/api/fix", { id: fid }, ev => {
+      if (ev.type === "start") put("▶ " + ev.cmd, "sys-line");
+      else if (ev.type === "line") put(ev.text, ev.sys ? "sys-line" : null, ev.cr);
+      else if (ev.type === "error") put("Error: " + ev.error, "err-line");
+      else if (ev.type === "end") { ok = !ev.code && !ev.stopped; put(ev.stopped ? "■ Stopped" : ev.code ? `✕ Finished with errors (exit ${ev.code})` : "✓ Done", ev.code ? "err-line" : "ok-line"); }
+    });
+  } catch (e) { put("Error: " + e.message, "err-line"); }
+  setBusy?.(false);
+  return ok;
+}
+
 // ---------------------------------------------------------------- check suites (Network + Device tabs)
 let ALLCHECKS = [];
 const LABEL = { pass: "PASS", warn: "WARN", fail: "FAIL", info: "INFO", skip: "SKIP", running: "", idle: "—" };
 
 function Suite(o) {
   // o: {groups:[...], lists:{group:el}, verdictEl, factsEl, runBtn, exportBtn, title, verdict(S), facts(S), after(S)}
-  const S = { checks: [], results: {}, running: false, lastRun: null, ...o };
+  const S = { checks: [], results: {}, fixLogs: {}, running: false, lastRun: null, ...o };
   S.init = () => {
     S.checks = ALLCHECKS.filter(c => S.groups.includes(c.group));
     for (const g of S.groups) {
@@ -136,6 +202,20 @@ function Suite(o) {
     if (r.details) body += `<details><summary>Raw output</summary><pre class="console" style="min-height:0">${esc(r.details)}</pre></details>`;
     if (!body) body = `<span class="muted small">No further details.</span>`;
     $(".chk-body", el).innerHTML = body;
+    const offers = (r.status === "fail" || r.status === "warn" || (r.status === "info" && id === "startup"))
+      ? (CHECK_FIXES[id] || []).filter(([fid, re]) => FIXES[fid] && (!re || re.test(r.summary))) : [];
+    if (offers.length) {
+      const bar = document.createElement("div"); bar.className = "fix-bar";
+      bar.innerHTML = `<span class="fix-lbl">One-click fix</span>`;
+      const pre = document.createElement("pre"); pre.className = "console fix-out hidden";
+      offers.forEach(([fid]) => bar.appendChild(fixButton(fid, async f => {
+        const ok = await runFix(f, pre, busy => $$("button", bar).forEach(x => x.disabled = busy || x.title.includes("Needs admin")));
+        S.fixLogs[id] = pre.innerHTML;
+        if (ok && !FIXES[f].long) { await S.runOne(id); S.refresh(); }
+      })));
+      $(".chk-body", el).prepend(pre); $(".chk-body", el).prepend(bar);
+      if (S.fixLogs[id]) { pre.innerHTML = S.fixLogs[id]; pre.classList.remove("hidden"); }
+    }
     el.classList.toggle("open", r.status === "fail" || r.status === "warn");
   };
   S.refresh = () => { S.renderFacts(); S.renderVerdict(); S.after?.(S); };
@@ -317,6 +397,21 @@ async function runTool() {
   toolJob = null;
   $("#tool-run").disabled = false; $("#tool-stop").disabled = true;
 }
+function renderQuickFixes() {
+  const grid = $("#qf-grid"); grid.innerHTML = "";
+  Object.values(FIXES).forEach(f => {
+    const card = document.createElement("div"); card.className = "qf";
+    card.innerHTML = `<div><b>${esc(f.label)}</b>${f.admin ? ' <span class="tag">admin</span>' : ""}${f.long ? ' <span class="tag">slow</span>' : ""}</div><div class="muted small">${esc(f.desc)}</div>`;
+    card.appendChild(fixButton(f.id, async fid => {
+      $("#tool-cmd").textContent = "⚡ " + f.label;
+      await runFix(fid, $("#tool-out"), busy => { $$("#qf-grid button").forEach(x => x.disabled = busy || x.title.includes("Needs admin")); $("#tool-run").disabled = busy; });
+    }));
+    $("button", card).textContent = $("button", card).disabled ? "🔒 Needs admin" : "Run";
+    grid.appendChild(card);
+  });
+  $("#qf-wrap").classList.toggle("hidden", !Object.keys(FIXES).length);
+}
+
 $("#tool-run").onclick = runTool;
 $("#tool-target").onkeydown = e => { if (e.key === "Enter") runTool(); };
 $("#tool-stop").onclick = () => toolJob && api("/api/stop", { job: toolJob });
@@ -578,7 +673,11 @@ function renderHistory() {
 
 // ---------------------------------------------------------------- boot
 (async () => {
-  try { await loadInfo(); ALLCHECKS = await api("/api/checks"); NET.init(); DEV.init(); }
+  try {
+    await loadInfo();
+    [ALLCHECKS, FIXES] = await Promise.all([api("/api/checks"), api("/api/fixes").then(l => Object.fromEntries(l.map(f => [f.id, f])))]);
+    NET.init(); DEV.init(); renderQuickFixes();
+  }
   catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="note err" style="margin:16px">Can't talk to the NetDoctor backend: ${esc(e.message)}. Is it still running? Reload the page after restarting it.</div>`); return; }
   setPreset("quick");
   nmFormChanged(false);

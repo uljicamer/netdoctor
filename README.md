@@ -28,6 +28,11 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 - Security: firewall, antivirus (real-time protection, definition age, detections), disk encryption (BitLocker / LUKS / FileVault), OS update age, services exposed to the network, and hardening (RDP, UAC, SMBv1, Secure Boot, Guest account, SSH config, UID-0 accounts). It also gives a security score out of 100.
 - Run it as admin for SMART wear and temperature, the full event and kernel logs, and SMBv1 detection.
 
+**One-click fixes:** failing checks offer repair buttons that run the fix and then re-check. Click once to arm and again to confirm. All fixes are also in **Tools > Quick fixes**.
+- Windows: flush DNS, renew IP, restart the adapter, reset the network stack, switch DNS to 1.1.1.1/8.8.8.8 (or revert), sync the clock, turn the firewall on, update Defender and run a quick scan, SFC, DISM, chkdsk, disable SMBv1, delete temp files, clean up old updates.
+- Linux/macOS: the network, DNS, clock, firewall and package-cleanup fixes.
+- Fixes that need admin show a 🔒 when NetDoctor isn't elevated.
+
 **Tools:** ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
 
 **Nmap:** form-based nmap with 11 presets (ping sweep, quick, full, intense, UDP, vuln scripts, SMB, web enumeration…), a live command preview, a progress bar, a parsed results view (hosts, ports, versions, OS guess, NSE script output, risk notes on dangerous open ports), raw output, a readable HTML report, XML download, and session history.
