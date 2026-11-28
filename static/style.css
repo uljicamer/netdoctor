@@ -340,3 +340,26 @@ tr.offline td { opacity: .55; }
 .badge.kev { background: #7a1020; color: #ffd0d6; }
 @media (max-width: 960px) { .key-grid { grid-template-columns: 1fr; } }
 .ioc td a { white-space: nowrap; }
+
+/* history */
+.changes { margin: -6px 0 16px; padding: 10px 16px; border: 1px dashed var(--line); border-radius: var(--r); font-size: 13px; }
+.changes b { margin-right: 6px; } .changes .w { color: var(--fail); } .changes .b { color: var(--pass); }
+.chg { display: flex; gap: 8px; align-items: baseline; padding: 3px 0; }
+.chg .arrow { font-family: var(--mono); font-size: 11px; white-space: nowrap; }
+.sched { padding: 12px 16px; margin-bottom: 8px; }
+.sched-row { display: flex; gap: 18px; align-items: center; flex-wrap: wrap; }
+.sched-row label { display: flex; align-items: center; gap: 6px; cursor: pointer; }
+.field.inline { flex-direction: row; align-items: center; gap: 8px; } .field.inline select { width: auto; }
+#sc-status { margin-top: 8px; }
+.small-select { width: auto; padding: 3px 8px; font-size: 12px; margin-left: 8px; }
+#h-list tr.sel td { background: rgba(61,220,151,.07); }
+#h-view { margin-top: 14px; }
+.hv-head { display: flex; align-items: center; gap: 10px; margin-bottom: 10px; }
+.hv-head h3 { margin: 0; font-size: 15px; }
+/* header with many tabs */
+.top { gap: 14px; }
+.tab-btn { white-space: nowrap; padding: 8px 11px; }
+#bundle { white-space: nowrap; }
+.sys { flex-wrap: nowrap; }
+@media (max-width: 1500px) { .sys .chip:nth-child(-n+2) { display: none; } }
+@media (max-width: 1180px) { .tabs { flex-wrap: wrap; } .sys { display: none; } }

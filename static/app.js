@@ -236,6 +236,7 @@ function Suite(o) {
     }
     S.lastRun = new Date();
     S.renderVerdict();
+    afterSuiteRun(S);
     S.running = false;
     S.runBtn.disabled = false; S.exportBtn.disabled = false; S.runBtn.textContent = "Run again";
   };
@@ -404,7 +405,7 @@ $("#sp-run").onclick = async () => {
         $("#sp-idle").textContent = ev.idle_ms; $("#sp-jit").textContent = `ms · jitter ${ev.jitter_ms} ms`;
         $("#sp-loaded").textContent = Math.max(ev.loaded_down_ms || 0, ev.loaded_up_ms || 0) || "—";
         $("#sp-grade").textContent = ev.grade; $("#sp-grade").className = "v " + ev.grade[0]; $("#sp-bloat").textContent = ev.bloat_ms != null ? `+${ev.bloat_ms} ms under load` : "";
-        spVerdict(ev); SP.last = ev;
+        spVerdict(ev); SP.last = ev; if (ev.down || ev.up) saveRun("speed", ev);
       }
       else if (ev.type === "error") $("#sp-verdict").innerHTML = `<div class="note err">${esc(ev.error)}</div>`;
       else if (ev.type === "end") $("#sp-phase").textContent = ev.stopped ? "Stopped." : "Done.";
@@ -850,6 +851,7 @@ async function runNmap() {
     currentScan = { job, cmd, result, raw: raw.textContent, when: new Date() };
     $("#nmap-xml").dataset.job = job; $("#nmap-xml").classList.remove("hidden"); $("#nmap-html").classList.remove("hidden");
     nmapHistory.unshift(currentScan);
+    saveRun("nmap", { cmd, result });
     nmapHistory = nmapHistory.slice(0, 15);
     renderHistory();
   } else {
@@ -1063,6 +1065,144 @@ async function lookupCves(btn) {
   renderNmap(currentScan.result, true);
 }
 
+// ---------------------------------------------------------------- history, compare, schedule
+const RANK = { pass: 0, info: 0, skip: 0, warn: 1, fail: 2 };
+const checkName = id => (ALLCHECKS.find(c => c.id === id) || {}).name || id;
+function slimResults(results) {
+  const o = {}; for (const [id, r] of Object.entries(results)) o[id] = { status: r.status, summary: r.summary, data: r.data || {}, fixes: r.fixes || [], details: (r.details || "").slice(0, 3000) };
+  return o;
+}
+function diffChecks(a, b) {
+  const ids = [...new Set([...Object.keys(a || {}), ...Object.keys(b || {})])];
+  const out = { worse: [], better: [], changed: [], text: [], same: 0 };
+  for (const id of ids) {
+    const o = (a || {})[id], n = (b || {})[id];
+    if (!o || !n) { out.changed.push({ id, o, n }); continue; }
+    if (o.status !== n.status) (RANK[n.status] > RANK[o.status] ? out.worse : RANK[n.status] < RANK[o.status] ? out.better : out.changed).push({ id, o, n });
+    else if (o.summary !== n.summary) out.text.push({ id, o, n });
+    else out.same++;
+  }
+  return out;
+}
+function chgRow(x, cls) {
+  return `<div class="chg"><span class="arrow ${cls}">${esc((x.o?.status || "—").toUpperCase())} → ${esc((x.n?.status || "—").toUpperCase())}</span><b>${esc(checkName(x.id))}</b><span class="muted">${esc(x.n?.summary || "")}</span></div>`;
+}
+function diffHtml(d, oldTs) {
+  if (!d.worse.length && !d.better.length && !d.changed.length) return `<span class="muted">No status changes since ${new Date(oldTs * 1000).toLocaleString()} (${d.same + d.text.length} checks unchanged).</span>`;
+  return `<div><b>Since ${new Date(oldTs * 1000).toLocaleString()}:</b>${d.worse.length ? ` <span class="w">${d.worse.length} got worse</span>` : ""}${d.better.length ? ` <span class="b">${d.better.length} improved</span>` : ""}</div>` +
+    d.worse.map(x => chgRow(x, "w")).join("") + d.better.map(x => chgRow(x, "b")).join("") + d.changed.map(x => chgRow(x, "")).join("") +
+    (d.text.length ? `<details><summary>${d.text.length} check(s) with same status but different details</summary>${d.text.map(x => chgRow(x, "")).join("")}</details>` : "");
+}
+async function saveRun(kind, payload) {
+  try { return await api("/api/history/save", { kind, payload }); } catch (e) { console.warn("history save failed", e); }
+}
+async function afterSuiteRun(S) {
+  const kind = S.title.toLowerCase(), payload = slimResults(S.results);
+  const box = $(kind === "network" ? "#net-changes" : "#dev-changes");
+  try {
+    const prev = (await api("/api/history?kind=" + kind))[0];
+    if (prev) { const old = await api("/api/history/get?id=" + prev.id); box.innerHTML = diffHtml(diffChecks(old.payload, payload), old.ts); box.classList.remove("hidden"); }
+  } catch {}
+  await saveRun(kind, payload);
+}
+
+function diffNmap(a, b) {
+  const host = r => Object.fromEntries((r?.hosts || []).filter(h => h.state === "up").map(h => [h.ip, h]));
+  const A = host(a), B = host(b), lines = [];
+  for (const ip of Object.keys(B)) if (!A[ip]) lines.push(["w", `New host ${ip} ${(B[ip].hostnames || []).join(", ")}`]);
+  for (const ip of Object.keys(A)) if (!B[ip]) lines.push(["", `Host ${ip} no longer up`]);
+  for (const ip of Object.keys(B)) if (A[ip]) {
+    const po = Object.fromEntries(A[ip].ports.filter(p => p.state === "open").map(p => [p.port + "/" + p.proto, p]));
+    const pn = Object.fromEntries(B[ip].ports.filter(p => p.state === "open").map(p => [p.port + "/" + p.proto, p]));
+    for (const k of Object.keys(pn)) if (!po[k]) lines.push(["w", `${ip}: port ${k} (${pn[k].service}) newly OPEN`]);
+    for (const k of Object.keys(po)) if (!pn[k]) lines.push(["b", `${ip}: port ${k} (${po[k].service}) now closed`]);
+    for (const k of Object.keys(pn)) if (po[k] && po[k].version !== pn[k].version && pn[k].version) lines.push(["", `${ip}: ${k} version ${po[k].version || "?"} → ${pn[k].version}`]);
+  }
+  return lines.length ? lines.map(([c, t]) => `<div class="chg"><span class="${c === "w" ? "w" : c === "b" ? "b" : ""}">${c === "w" ? "▲" : c === "b" ? "▼" : "•"}</span>${esc(t)}</div>`).join("") : `<span class="muted">No differences in hosts or open ports.</span>`;
+}
+function statsText(e) {
+  const s = e.stats || {};
+  if (e.kind === "network" || e.kind === "device") return ["fail", "warn", "pass"].filter(k => s[k]).map(k => `<span class="st ${k === "pass" ? "clean" : k === "fail" ? "malicious" : "suspicious"}">${s[k]} ${k}</span>`).join(" ");
+  if (e.kind === "nmap") return `${s.up ?? "?"} up · ${s.open ?? "?"} open ports <span class="muted mono">${esc(s.cmd || "")}</span>`;
+  if (e.kind === "speed") return `${s.down ?? "?"} ↓ / ${s.up ?? "?"} ↑ Mbps · ${s.idle_ms ?? "?"} ms · ${esc(s.grade || "")}`;
+  return "";
+}
+let H_SEL = [];
+async function histLoad() {
+  const list = await api("/api/history" + ($("#h-kind").value ? "?kind=" + $("#h-kind").value : ""));
+  H_SEL = H_SEL.filter(id => list.some(e => e.id === id));
+  $("#h-cmp").disabled = !(H_SEL.length === 2 && new Set(list.filter(e => H_SEL.includes(e.id)).map(e => e.kind)).size === 1);
+  $("#h-list").innerHTML = !list.length ? `<div class="empty" style="border:0">Nothing saved yet: run a diagnosis, scan or speed test.</div>` :
+    `<table><tr><th></th><th>When</th><th>Kind</th><th>Result</th><th></th></tr>${list.slice(0, 200).map(e =>
+      `<tr data-id="${esc(e.id)}" class="${H_SEL.includes(e.id) ? "sel" : ""}"><td><input type="checkbox" ${H_SEL.includes(e.id) ? "checked" : ""}></td>
+       <td class="mono">${new Date(e.ts * 1000).toLocaleString()}</td><td>${esc(e.kind)}${e.scheduled ? ' <span class="tag">scheduled</span>' : ""}</td><td>${statsText(e)}</td>
+       <td><button class="linkbtn h-view">view</button><button class="linkbtn h-del">delete</button></td></tr>`).join("")}</table>`;
+  $$("#h-list tr[data-id]").forEach(tr => {
+    const id = tr.dataset.id;
+    $("input", tr).onchange = e => { H_SEL = e.target.checked ? [...H_SEL, id].slice(-2) : H_SEL.filter(x => x !== id); histLoad(); };
+    $(".h-view", tr).onclick = () => histView(id);
+    $(".h-del", tr).onclick = async () => { await api("/api/history/delete", { id }); H_SEL = H_SEL.filter(x => x !== id); histLoad(); };
+  });
+}
+async function histView(id) {
+  const e = await api("/api/history/get?id=" + id);
+  let body = "";
+  if (e.kind === "network" || e.kind === "device")
+    body = `<table><tr><th>Status</th><th>Check</th><th>Result</th></tr>${Object.entries(e.payload).map(([cid, r]) =>
+      `<tr><td><span class="pill ${esc(r.status)}">${esc(r.status.toUpperCase())}</span></td><td><b>${esc(checkName(cid))}</b></td><td>${esc(r.summary)}${r.details ? `<details><summary>Raw output</summary><pre class="console" style="min-height:0">${esc(r.details)}</pre></details>` : ""}</td></tr>`).join("")}</table>`;
+  else if (e.kind === "nmap") { body = `<div class="panel" style="padding:12px">${nmapBody({ cmd: e.payload.cmd, result: e.payload.result, when: new Date(e.ts * 1000) })}</div>`; }
+  else if (e.kind === "speed") { const r = e.payload; body = `<div class="panel" style="padding:12px">↓ <b>${fmtMbps(r.down)}</b> Mbps · ↑ <b>${fmtMbps(r.up)}</b> Mbps · idle ${r.idle_ms} ms · busy ${Math.max(r.loaded_down_ms || 0, r.loaded_up_ms || 0)} ms · bufferbloat <b>${esc(r.grade)}</b> · ${esc([r.isp, r.colo].filter(Boolean).join(", "))}</div>`; }
+  $("#h-view").innerHTML = `<div class="hv-head"><h3>${esc(e.kind)} · ${new Date(e.ts * 1000).toLocaleString()}</h3>${e.scheduled ? '<span class="tag">scheduled</span>' : ""}<span class="spacer" style="flex:1"></span><button class="btn small" onclick="document.getElementById('h-view').innerHTML=''">Close</button></div>${body}`;
+  $("#h-view").scrollIntoView({ behavior: "smooth" });
+}
+$("#h-kind").onchange = () => { H_SEL = []; histLoad(); };
+$("#h-cmp").onclick = async () => {
+  const [a, b] = (await Promise.all(H_SEL.map(id => api("/api/history/get?id=" + id)))).sort((x, y) => x.ts - y.ts);
+  let body;
+  if (a.kind === "network" || a.kind === "device") body = diffHtml(diffChecks(a.payload, b.payload), a.ts);
+  else if (a.kind === "nmap") body = diffNmap(a.payload.result, b.payload.result);
+  else { const d = (k) => { const x = (b.payload[k] || 0) - (a.payload[k] || 0); return `${x >= 0 ? "+" : ""}${Math.round(x * 10) / 10}`; };
+    body = `Download ${fmtMbps(a.payload.down)} → <b>${fmtMbps(b.payload.down)}</b> Mbps (${d("down")}) · Upload ${fmtMbps(a.payload.up)} → <b>${fmtMbps(b.payload.up)}</b> (${d("up")}) · Idle latency ${a.payload.idle_ms} → <b>${b.payload.idle_ms}</b> ms · Bufferbloat ${esc(a.payload.grade)} → <b>${esc(b.payload.grade)}</b>`; }
+  $("#h-view").innerHTML = `<div class="hv-head"><h3>Compare ${esc(a.kind)}: ${new Date(a.ts * 1000).toLocaleString()} → ${new Date(b.ts * 1000).toLocaleString()}</h3><span class="spacer" style="flex:1"></span><button class="btn small" onclick="document.getElementById('h-view').innerHTML=''">Close</button></div><div class="panel changes" style="margin:0">${body}</div>`;
+};
+
+// ---- schedule + notifications
+let SC_EV = null;
+function scRender(v) {
+  const c = v.cfg;
+  $("#sc-on").checked = c.enabled; $("#sc-int").value = String(c.interval_min); $("#sc-net").checked = c.suites.includes("network"); $("#sc-dev").checked = c.suites.includes("device"); $("#sc-desk").checked = c.notify_desktop;
+  const last = v.last[0];
+  $("#sc-status").innerHTML = (v.running ? "● Running scheduled checks now… " : c.enabled ? `Next run ${v.next_run ? new Date(v.next_run * 1000).toLocaleTimeString() : "soon"}. ` : "Off. ") +
+    (last ? `Last run ${new Date(last.ts * 1000).toLocaleString()} (${last.suite}): ${last.worse.length ? `<span class="k-local">${last.worse.length} new problem(s): ${esc(last.worse.map(w => w.name).join(", "))}</span>` : "no new problems"}.` : "") +
+    " Runs only while NetDoctor is running.";
+}
+async function scPoll() {
+  try {
+    const v = await api("/api/schedule?since=" + (SC_EV ?? 0));
+    if (SC_EV !== null) for (const e of v.events) {
+      toast(e.title);
+      try { if ("Notification" in window && Notification.permission === "granted") new Notification(e.title, { body: e.body }); } catch {}
+    }
+    SC_EV = v.ev_id;
+    if ($("#tab-history").classList.contains("active")) scRender(v);
+    return v;
+  } catch {}
+}
+async function scSave() {
+  const suites = [$("#sc-net").checked && "network", $("#sc-dev").checked && "device"].filter(Boolean);
+  try {
+    if ($("#sc-on").checked && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
+    scRender(await api("/api/schedule", { enabled: $("#sc-on").checked, interval_min: +$("#sc-int").value, suites, notify_desktop: $("#sc-desk").checked }));
+  } catch (e) { toast(e.message); scPoll().then(v => v && scRender(v)); }
+}
+["#sc-on", "#sc-int", "#sc-net", "#sc-dev", "#sc-desk"].forEach(x => $(x).onchange = scSave);
+$("#sc-run").onclick = async () => {
+  const suites = [$("#sc-net").checked && "network", $("#sc-dev").checked && "device"].filter(Boolean);
+  try { await api("/api/schedule/run", { suites }); toast("Started"); setTimeout(() => scPoll().then(v => v && scRender(v)), 800); } catch (e) { toast(e.message); }
+};
+setInterval(scPoll, 20000);
+$$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "history") { histLoad(); scPoll().then(v => v && scRender(v)); } }));
+
 // ---------------------------------------------------------------- support bundle
 function suiteSection(S, title, anchor) {
   const done = S.checks.some(c => S.results[c.id]);
@@ -1146,6 +1286,7 @@ $("#bundle").onclick = supportBundle;
     [ALLCHECKS, FIXES] = await Promise.all([api("/api/checks"), api("/api/fixes").then(l => Object.fromEntries(l.map(f => [f.id, f])))]);
     NET.init(); DEV.init(); renderQuickFixes();
     await monPoll(); if (MON.running && !MON.timer) MON.timer = setInterval(monPoll, 2000);
+    scPoll();
   }
   catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="note err" style="margin:16px">Can't talk to the NetDoctor backend: ${esc(e.message)}. Is it still running? Reload the page after restarting it.</div>`); return; }
   setPreset("quick");

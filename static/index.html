@@ -21,6 +21,7 @@
     <button class="tab-btn" data-tab="device">Device</button>
     <button class="tab-btn" data-tab="monitor">Monitor</button>
     <button class="tab-btn" data-tab="intel">Intel</button>
+    <button class="tab-btn" data-tab="history">History</button>
     <button class="tab-btn" data-tab="tools">Tools</button>
     <button class="tab-btn" data-tab="nmap">Nmap</button>
   </nav>
@@ -42,6 +43,7 @@
       </div>
     </div>
     <div id="verdict" class="verdict hidden"></div>
+    <div id="net-changes" class="changes hidden"></div>
     <div id="facts" class="facts hidden"></div>
     <div id="checks" class="checks"></div>
   </section>
@@ -104,6 +106,7 @@
     </div>
     <div id="dev-admin-note" class="note hidden"></div>
     <div id="dev-verdict" class="verdict hidden"></div>
+    <div id="dev-changes" class="changes hidden"></div>
     <div id="dev-facts" class="facts hidden"></div>
     <div class="group-head"><h3>Health</h3><span id="dev-health-sum"></span></div>
     <div id="dev-health" class="checks"></div>
@@ -166,6 +169,31 @@
       </div>
       <div class="actions"><span class="muted small" id="key-dir"></span><span class="spacer"></span><button id="key-save" class="btn primary">Save keys</button></div>
     </details>
+  </section>
+
+  <!-- ============================ HISTORY ============================ -->
+  <section id="tab-history" class="tab">
+    <div class="hero">
+      <div><h1>History &amp; scheduled checks</h1>
+        <p class="muted">Every network/device diagnosis, nmap scan and speed test is saved. Pick any two of the same kind to see what changed. Scheduled checks run in the background while NetDoctor is open and notify you when something new breaks.</p></div>
+    </div>
+    <div class="panel sched">
+      <div class="sched-row">
+        <label class="switch"><input type="checkbox" id="sc-on"> <b>Scheduled checks</b></label>
+        <label class="field inline"><span>Every</span><select id="sc-int">
+          <option value="15">15 min</option><option value="30">30 min</option><option value="60" selected>1 hour</option><option value="180">3 hours</option><option value="360">6 hours</option><option value="1440">24 hours</option></select></label>
+        <label><input type="checkbox" id="sc-net" checked> Network</label>
+        <label><input type="checkbox" id="sc-dev"> Device</label>
+        <label title="Windows toast / macOS notification / notify-send"><input type="checkbox" id="sc-desk" checked> Desktop notifications</label>
+        <span class="spacer"></span><button id="sc-run" class="btn small">Run now</button>
+      </div>
+      <div id="sc-status" class="muted small"></div>
+    </div>
+    <div class="group-head"><h3>Saved runs</h3>
+      <select id="h-kind" class="small-select"><option value="">All</option><option value="network">Network</option><option value="device">Device</option><option value="nmap">Nmap</option><option value="speed">Speed</option></select>
+      <span class="spacer"></span><button id="h-cmp" class="btn small primary" disabled>Compare selected</button></div>
+    <div id="h-list" class="panel"><div class="empty" style="border:0">Nothing saved yet.</div></div>
+    <div id="h-view"></div>
   </section>
 
   <!-- ============================ TOOLS ============================ -->

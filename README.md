@@ -4,7 +4,7 @@ Local network troubleshooting tool with a web GUI. Pure Python standard library,
 
 ## Run
 
-Requires Python 3.8+.
+Requires Python 3.9+.
 
 ```
 python netdoctor.py              # Windows
@@ -53,6 +53,12 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 **Intel:** threat-intel lookups for IPs, domains, URLs and file hashes (defanged input is OK, up to 25 at a time) against VirusTotal, AbuseIPDB, ThreatFox, URLhaus, MalwareBazaar, Spamhaus DBL and DNS blocklists. Free API keys are stored locally in the data folder.
 
 **CVE lookup:** after an nmap scan with `-sV`, one click looks up known CVEs for each detected service version in the NVD, with CVSS scores and flags for CVEs actively exploited in the wild (CISA KEV). Results are cached for 7 days and included in the HTML report.
+
+**History:** every network/device diagnosis, nmap scan and speed test is saved automatically. Pick any two runs of the same kind to compare them: checks that got worse or better, new hosts, newly open ports, service version changes, speed deltas. After each diagnosis, a "changes since last run" summary appears under the verdict.
+
+**Scheduled checks:** run the network and/or device checks every 15 minutes to 24 hours in the background while NetDoctor is open. When a check gets worse than the previous run, you get a desktop notification (Windows toast, macOS Notification Center, Linux notify-send) and a browser notification.
+
+**Data folder:** settings, API keys, history, LAN inventory and caches live in `netdoctor-data/` next to the program (so a USB copy is fully portable), or `~/.netdoctor` if that isn't writable.
 
 **Tools:** event log browser (top recurring errors grouped, with explanations of what common event IDs mean), ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
 

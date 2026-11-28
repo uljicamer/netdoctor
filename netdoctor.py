@@ -4390,6 +4390,221 @@ def settings_view():
     return {"keys": {k: bool(cfg_get(k)) for k in API_KEYS}, "names": API_KEYS, "data_dir": data_dir()}
 
 
+# --------------------------------------------------------------------------- history & scheduled checks
+
+HIST_KINDS = ("network", "device", "nmap", "speed")
+HIST_MAX = 300
+STATUS_RANK = {"pass": 0, "info": 0, "skip": 0, "warn": 1, "fail": 2}
+CHECK_LOCK = threading.RLock()
+
+
+def _hist_path(*p):
+    d = os.path.join(data_dir(), "history")
+    os.makedirs(d, exist_ok=True)
+    return os.path.join(d, *p)
+
+
+def _hist_index():
+    return jload(os.path.join("history", "index.json"), []) or []
+
+
+def _hist_stats(kind, payload):
+    if kind in ("network", "device"):
+        c = {}
+        for r in (payload or {}).values():
+            c[r.get("status")] = c.get(r.get("status"), 0) + 1
+        return c
+    if kind == "nmap":
+        hs = [h for h in ((payload or {}).get("result") or {}).get("hosts", []) if h.get("state") == "up"]
+        return {"up": len(hs), "open": sum(1 for h in hs for p in h.get("ports", []) if p.get("state") == "open"), "cmd": (payload or {}).get("cmd")}
+    if kind == "speed":
+        return {k: (payload or {}).get(k) for k in ("down", "up", "idle_ms", "grade")}
+    return {}
+
+
+def hist_save(kind, payload, label=None, scheduled=False):
+    if kind not in HIST_KINDS:
+        raise ValueError("Unknown history kind.")
+    ts = time.time()
+    hid = "%s-%s-%s" % (kind, time.strftime("%Y%m%d-%H%M%S", time.localtime(ts)), secrets.token_hex(2))
+    entry = {"id": hid, "kind": kind, "ts": ts, "host": socket.gethostname(), "label": (label or "")[:80], "scheduled": scheduled, "payload": payload}
+    jsave(os.path.join("history", hid + ".json"), entry)
+    with DATA_LOCK:
+        idx = _hist_index()
+        idx.append({k: entry[k] for k in ("id", "kind", "ts", "label", "scheduled")} | {"stats": _hist_stats(kind, payload)})
+        same = [e for e in idx if e["kind"] == kind]
+        drop = {e["id"] for e in sorted(same, key=lambda e: e["ts"])[:-HIST_MAX]} if len(same) > HIST_MAX else set()
+        for d in drop:
+            try:
+                os.remove(_hist_path(d + ".json"))
+            except OSError:
+                pass
+        idx = [e for e in idx if e["id"] not in drop]
+    jsave(os.path.join("history", "index.json"), idx)
+    return {"id": hid, "ts": ts}
+
+
+def hist_list(kind=None):
+    idx = _hist_index()
+    return sorted([e for e in idx if not kind or e["kind"] == kind], key=lambda e: -e["ts"])
+
+
+def _hist_id(hid):
+    if not re.fullmatch(r"[\w-]{5,80}", hid or ""):
+        raise ValueError("Bad id.")
+    return hid
+
+
+def hist_get(hid):
+    e = jload(os.path.join("history", _hist_id(hid) + ".json"))
+    if not e:
+        raise ValueError("Not found.")
+    return e
+
+
+def hist_delete(hid):
+    hid = _hist_id(hid)
+    try:
+        os.remove(_hist_path(hid + ".json"))
+    except OSError:
+        pass
+    with DATA_LOCK:
+        idx = [e for e in _hist_index() if e["id"] != hid]
+    jsave(os.path.join("history", "index.json"), idx)
+    return {"ok": True}
+
+
+def slim_result(r):
+    return {"status": r.get("status"), "summary": r.get("summary"), "data": r.get("data") or {},
+            "fixes": r.get("fixes") or [], "details": (r.get("details") or "")[:3000]}
+
+
+def desktop_notify(title, body):
+    try:
+        if IS_WIN:
+            ps(r'''
+[Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime] > $null
+$t=[Windows.UI.Notifications.ToastNotificationManager]::GetTemplateContent([Windows.UI.Notifications.ToastTemplateType]::ToastText02)
+$x=$t.GetElementsByTagName('text'); $null=$x.Item(0).AppendChild($t.CreateTextNode(%s)); $null=$x.Item(1).AppendChild($t.CreateTextNode(%s))
+[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('{1AC14E77-02E7-4E5D-B744-2EB1AE5198B7}\WindowsPowerShell\v1.0\powershell.exe').Show((New-Object Windows.UI.Notifications.ToastNotification $t))
+''' % (psq(title), psq(body[:250])), timeout=20)
+        elif IS_MAC:
+            q = lambda s: '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+            run(["osascript", "-e", "display notification %s with title %s" % (q(body[:250]), q(title))])
+        elif shutil.which("notify-send"):
+            user = os.environ.get("SUDO_USER")
+            if user and os.geteuid() == 0:
+                import pwd
+                uid = pwd.getpwnam(user).pw_uid
+                run(["sudo", "-u", user, "env", "DISPLAY=:0", "DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%d/bus" % uid, "notify-send", "-a", "NetDoctor", title, body[:250]])
+            else:
+                run(["notify-send", "-a", "NetDoctor", title, body[:250]])
+    except Exception:
+        pass
+
+
+SCHED_DEFAULT = {"enabled": False, "interval_min": 60, "suites": ["network"], "notify_desktop": True}
+
+
+class Scheduler:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.events, self.ev_id, self.last = [], 0, []
+        self.next_run, self.running, self.thread = None, False, None
+        self.wake = threading.Event()
+
+    def cfg(self):
+        c = dict(SCHED_DEFAULT)
+        c.update(jload("schedule.json", {}) or {})
+        return c
+
+    def configure(self, upd):
+        c = self.cfg()
+        if "enabled" in upd:
+            c["enabled"] = bool(upd["enabled"])
+        if "interval_min" in upd:
+            v = int(upd["interval_min"])
+            if not 5 <= v <= 1440:
+                raise ValueError("Interval must be between 5 minutes and 24 hours.")
+            c["interval_min"] = v
+        if "suites" in upd:
+            s = [x for x in upd["suites"] if x in ("network", "device")]
+            if not s:
+                raise ValueError("Pick at least one: network or device.")
+            c["suites"] = s
+        if "notify_desktop" in upd:
+            c["notify_desktop"] = bool(upd["notify_desktop"])
+        jsave("schedule.json", c)
+        self.next_run = time.time() + c["interval_min"] * 60 if c["enabled"] else None
+        self.ensure()
+        self.wake.set()
+        return self.view()
+
+    def ensure(self):
+        if not (self.thread and self.thread.is_alive()):
+            self.thread = threading.Thread(target=self._loop, daemon=True)
+            self.thread.start()
+
+    def _loop(self):
+        while True:
+            try:
+                c = self.cfg()
+                if c["enabled"]:
+                    if self.next_run is None:
+                        self.next_run = time.time() + c["interval_min"] * 60
+                    if time.time() >= self.next_run:
+                        self.run_now()
+                        self.next_run = time.time() + c["interval_min"] * 60
+                else:
+                    self.next_run = None
+            except Exception:
+                pass
+            self.wake.wait(15)
+            self.wake.clear()
+
+    def run_now(self, suites=None):
+        if self.running:
+            return
+        self.running = True
+        try:
+            for suite in suites or self.cfg()["suites"]:
+                groups = ["network"] if suite == "network" else ["health", "security"]
+                prev = next(iter(hist_list(suite)), None)
+                prev_p = (hist_get(prev["id"]).get("payload") or {}) if prev else None
+                res = {}
+                with CHECK_LOCK:
+                    for c in CHECKS:
+                        if c["group"] in groups:
+                            res[c["id"]] = slim_result(run_check(c["id"]))
+                hist_save(suite, res, scheduled=True)
+                worse = []
+                for cid, r in res.items():
+                    old = (prev_p or {}).get(cid, {}).get("status") if prev_p is not None else "pass"
+                    if STATUS_RANK.get(r["status"], 0) > STATUS_RANK.get(old, 0):
+                        worse.append({"id": cid, "name": CHECK_MAP[cid]["name"], "old": old, "new": r["status"], "summary": r["summary"]})
+                counts = _hist_stats(suite, res)
+                with self.lock:
+                    self.last = ([{"ts": time.time(), "suite": suite, "counts": counts, "worse": worse}] + self.last)[:20]
+                if worse:
+                    title = "NetDoctor: %d new %s problem%s" % (len(worse), suite, "s" if len(worse) > 1 else "")
+                    body = "; ".join("%s: %s" % (w["name"], w["summary"][:80]) for w in worse[:3])
+                    with self.lock:
+                        self.ev_id += 1
+                        self.events = (self.events + [{"id": self.ev_id, "ts": time.time(), "title": title, "body": body, "suite": suite}])[-50:]
+                    if self.cfg().get("notify_desktop"):
+                        desktop_notify(title, body)
+        finally:
+            self.running = False
+
+    def view(self, since=0):
+        with self.lock:
+            return {"cfg": self.cfg(), "next_run": self.next_run, "running": self.running, "last": self.last,
+                    "events": [e for e in self.events if e["id"] > since], "ev_id": self.ev_id}
+
+
+SCHED = Scheduler()
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -4845,6 +5060,17 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             return self._json(MONITOR.data(since))
+        if path in ("/api/history", "/api/history/get", "/api/schedule"):
+            from urllib.parse import parse_qs
+            q = {k: v[0] for k, v in parse_qs(urlparse(self.path).query).items()}
+            try:
+                if path == "/api/history":
+                    return self._json(hist_list(q.get("kind")))
+                if path == "/api/history/get":
+                    return self._json(hist_get(q.get("id", "")))
+                return self._json(SCHED.view(int(q.get("since") or 0)))
+            except ValueError as e:
+                return self._json({"error": str(e)}, 400)
         if path == "/api/settings":
             return self._json(settings_view())
         if path == "/api/lan/inventory":
@@ -4880,7 +5106,8 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 if m.group(1) not in CHECK_MAP:
                     return self._json({"error": "unknown check"}, 404)
-                return self._json(run_check(m.group(1)))
+                with CHECK_LOCK:
+                    return self._json(run_check(m.group(1)))
             if path == "/api/tool":
                 job = uuid.uuid4().hex[:12]
                 return self._stream(tool_events(body, job))
@@ -4904,6 +5131,17 @@ class Handler(BaseHTTPRequestHandler):
                 return self._json(MONITOR.data(0) | {"samples": []})
             if path == "/api/monitor/stop":
                 MONITOR.stop()
+                return self._json({"ok": True})
+            if path == "/api/history/save":
+                return self._json(hist_save(str(body.get("kind")), body.get("payload"), body.get("label")))
+            if path == "/api/history/delete":
+                return self._json(hist_delete(str(body.get("id"))))
+            if path == "/api/schedule":
+                return self._json(SCHED.configure(body))
+            if path == "/api/schedule/run":
+                if SCHED.running:
+                    raise ValueError("A scheduled run is already in progress.")
+                threading.Thread(target=SCHED.run_now, args=(body.get("suites") or None,), daemon=True).start()
                 return self._json({"ok": True})
             if path == "/api/settings":
                 for k, v in (body.get("keys") or {}).items():
@@ -4987,6 +5225,7 @@ def main():
     print("NetDoctor %s on %s  |  %s %s  |  admin: %s  |  nmap: %s" % (
         VERSION, url, OS, platform.release(), "yes" if is_admin() else "no", nmap_version() or "not found"))
     print("Ctrl+C to quit.")
+    SCHED.ensure()
     if not a.no_browser:
         threading.Timer(0.6, lambda: webbrowser.open(url)).start()
     try:
