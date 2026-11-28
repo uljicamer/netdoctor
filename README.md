@@ -19,7 +19,17 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 
 **nmap** is only needed for the Nmap tab: https://nmap.org/download.html (Windows installer includes Npcap), `sudo apt install nmap`, or `brew install nmap`.
 
-## Tabs
+## Layout
+
+The sidebar groups everything by what you're trying to do:
+
+- **Overview → Dashboard:** the latest state of everything, plus **Run full check-up**.
+- **Check-up:** **Network** (is the internet working?), **Device health** (is this PC OK?), **Security** (am I safe? This computer, plus network & router). Each shows a verdict, fixes and changes since the last run, and sidebar badges show problem counts.
+- **Measure:** Speed test, Live monitor.
+- **Investigate:** Wi-Fi analyzer, LAN devices, Nmap scanner, Threat intel, Diagnostic tools, Event log.
+- **Manage:** Quick fixes, History & schedule, Settings (API keys, updates, data folder).
+
+## Features
 
 **Diagnose:** 13 checks run in order from the adapter outward: adapter/IP (DHCP/APIPA), router, internet by IP, DNS (system resolver vs. direct query to 1.1.1.1, plus hijack detection), HTTP and captive portals, HTTPS/TLS and public IP, clock skew, latency/jitter/loss (router vs. internet, to tell Wi-Fi problems from ISP ones), path MTU (PPPoE/VPN), outbound ports, IPv6, proxy, and Wi-Fi signal. You get a plain-language verdict saying where it breaks, OS-specific fixes (click a command to copy it), and an exportable text report.
 

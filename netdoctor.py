@@ -978,7 +978,7 @@ ROUTER_PORTS = [(21, "FTP"), (22, "SSH"), (23, "Telnet"), (53, "DNS"), (80, "HTT
                 (7547, "TR-069"), (8080, "HTTP alt"), (8291, "MikroTik Winbox"), (8443, "HTTPS alt")]
 
 
-@check("router", "Router security", "Risky services on the router (Telnet/FTP/SMB), UPnP, admin page and model.")
+@check("router", "Router security", "Risky services on the router (Telnet/FTP/SMB), UPnP, admin page and model.", group="netsec")
 def chk_router():
     ctx_base()
     gw = CTX.get("gateway")
@@ -1041,7 +1041,7 @@ def _whoami(server=None):
         return None
 
 
-@check("dnsprivacy", "DNS privacy & hijacking", "NXDOMAIN hijacking, DNS interception, encrypted-DNS availability, who sees your lookups.")
+@check("dnsprivacy", "DNS privacy & hijacking", "NXDOMAIN hijacking, DNS interception, encrypted-DNS availability, who sees your lookups.", group="netsec")
 def chk_dnsprivacy():
     if CTX.get("dns_ok") is False:
         return R("skip", "Skipped: DNS isn't working.")
@@ -1165,7 +1165,7 @@ def _same_net(a, b, bits=16):
         return False
 
 
-@check("vpn", "VPN & leaks", "Is a VPN active, and do DNS or IPv6 traffic leak around it?")
+@check("vpn", "VPN & leaks", "Is a VPN active, and do DNS or IPv6 traffic leak around it?", group="netsec")
 def chk_vpn():
     ctx_base()
     vp = vpn_ifaces()
@@ -1251,7 +1251,7 @@ def _safe(fn):
         return {"error": str(e)}
 
 
-@check("ipreputation", "Public IP reputation", "Is your internet IP on spam/botnet blocklists?")
+@check("ipreputation", "Public IP reputation", "Is your internet IP on spam/botnet blocklists?", group="netsec")
 def chk_ipreputation():
     if CTX.get("internet") is False or CTX.get("dns_ok") is False:
         return R("skip", "Skipped: no internet or DNS.")
@@ -4393,7 +4393,7 @@ def settings_view():
 
 # --------------------------------------------------------------------------- history & scheduled checks
 
-HIST_KINDS = ("network", "device", "nmap", "speed")
+HIST_KINDS = ("network", "health", "security", "device", "nmap", "speed")
 HIST_MAX = 300
 STATUS_RANK = {"pass": 0, "info": 0, "skip": 0, "warn": 1, "fail": 2}
 CHECK_LOCK = threading.RLock()
@@ -4410,7 +4410,7 @@ def _hist_index():
 
 
 def _hist_stats(kind, payload):
-    if kind in ("network", "device"):
+    if kind in ("network", "health", "security", "device"):
         c = {}
         for r in (payload or {}).values():
             c[r.get("status")] = c.get(r.get("status"), 0) + 1
@@ -4505,6 +4505,16 @@ $x=$t.GetElementsByTagName('text'); $null=$x.Item(0).AppendChild($t.CreateTextNo
 
 
 SCHED_DEFAULT = {"enabled": False, "interval_min": 60, "suites": ["network"], "notify_desktop": True}
+SUITE_GROUPS = {"network": ["network"], "health": ["health"], "security": ["security", "netsec"]}
+
+
+def _norm_suites(suites):
+    out = []
+    for x in suites or []:
+        for y in (["health", "security"] if x == "device" else [x]):   # older configs used "device"
+            if y in SUITE_GROUPS and y not in out:
+                out.append(y)
+    return out
 
 
 class Scheduler:
@@ -4517,6 +4527,7 @@ class Scheduler:
     def cfg(self):
         c = dict(SCHED_DEFAULT)
         c.update(jload("schedule.json", {}) or {})
+        c["suites"] = _norm_suites(c.get("suites")) or ["network"]
         return c
 
     def configure(self, upd):
@@ -4529,9 +4540,9 @@ class Scheduler:
                 raise ValueError("Interval must be between 5 minutes and 24 hours.")
             c["interval_min"] = v
         if "suites" in upd:
-            s = [x for x in upd["suites"] if x in ("network", "device")]
+            s = _norm_suites(upd["suites"])
             if not s:
-                raise ValueError("Pick at least one: network or device.")
+                raise ValueError("Pick at least one: network, device health or security.")
             c["suites"] = s
         if "notify_desktop" in upd:
             c["notify_desktop"] = bool(upd["notify_desktop"])
@@ -4568,8 +4579,8 @@ class Scheduler:
             return
         self.running = True
         try:
-            for suite in suites or self.cfg()["suites"]:
-                groups = ["network"] if suite == "network" else ["health", "security"]
+            for suite in _norm_suites(suites) or self.cfg()["suites"]:
+                groups = SUITE_GROUPS[suite]
                 prev = next(iter(hist_list(suite)), None)
                 prev_p = (hist_get(prev["id"]).get("payload") or {}) if prev else None
                 res = {}
@@ -4587,7 +4598,7 @@ class Scheduler:
                 with self.lock:
                     self.last = ([{"ts": time.time(), "suite": suite, "counts": counts, "worse": worse}] + self.last)[:20]
                 if worse:
-                    title = "NetDoctor: %d new %s problem%s" % (len(worse), suite, "s" if len(worse) > 1 else "")
+                    title = "NetDoctor: %d new %s problem%s" % (len(worse), {"health": "device health"}.get(suite, suite), "s" if len(worse) > 1 else "")
                     body = "; ".join("%s: %s" % (w["name"], w["summary"][:80]) for w in worse[:3])
                     with self.lock:
                         self.ev_id += 1

@@ -10,54 +10,102 @@
 </head>
 <body>
 <header class="top">
+  <button id="nav-toggle" class="btn small ghost nav-toggle" aria-label="Menu">☰</button>
   <div class="brand">
     <svg viewBox="0 0 24 24" class="logo" aria-hidden="true"><path d="M2 12h4l2-6 4 12 2-6h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
     <span>NetDoctor</span>
   </div>
-  <nav class="tabs" role="tablist">
-    <button class="tab-btn active" data-tab="diag">Network</button>
-    <button class="tab-btn" data-tab="speed">Speed</button>
-    <button class="tab-btn" data-tab="lan">Wi-Fi &amp; LAN</button>
-    <button class="tab-btn" data-tab="device">Device</button>
-    <button class="tab-btn" data-tab="monitor">Monitor</button>
-    <button class="tab-btn" data-tab="intel">Intel</button>
-    <button class="tab-btn" data-tab="history">History</button>
-    <button class="tab-btn" data-tab="tools">Tools</button>
-    <button class="tab-btn" data-tab="nmap">Nmap</button>
-  </nav>
   <div class="sys" id="sysinfo"></div>
   <button id="upd-btn" class="btn small ghost" title="Check for a newer version">Update</button>
-  <button id="bundle" class="btn small primary" title="Run any checks that haven't run yet, then save one HTML report with network, device, monitor and nmap results">Support bundle</button>
+  <button id="bundle" class="btn small primary" title="Run any checks that haven't run yet, then save one HTML report with every result">Support bundle</button>
 </header>
 
+<div class="layout">
+  <nav class="side" id="side">
+    <div class="side-group">Overview</div>
+    <button class="tab-btn active" data-tab="home"><span class="ic">⌂</span>Dashboard<span class="nb" id="nb-home"></span></button>
+    <div class="side-group">Check-up</div>
+    <button class="tab-btn" data-tab="diag"><span class="ic">◎</span>Network<span class="nb" id="nb-diag"></span></button>
+    <button class="tab-btn" data-tab="health"><span class="ic">♥</span>Device health<span class="nb" id="nb-health"></span></button>
+    <button class="tab-btn" data-tab="security"><span class="ic">⛨</span>Security<span class="nb" id="nb-security"></span></button>
+    <div class="side-group">Measure</div>
+    <button class="tab-btn" data-tab="speed"><span class="ic">⚡</span>Speed test<span class="nb" id="nb-speed"></span></button>
+    <button class="tab-btn" data-tab="monitor"><span class="ic">∿</span>Live monitor<span class="nb" id="nb-monitor"></span></button>
+    <div class="side-group">Investigate</div>
+    <button class="tab-btn" data-tab="wifi"><span class="ic">≋</span>Wi-Fi analyzer<span class="nb" id="nb-wifi"></span></button>
+    <button class="tab-btn" data-tab="lan"><span class="ic">⊞</span>LAN devices<span class="nb" id="nb-lan"></span></button>
+    <button class="tab-btn" data-tab="nmap"><span class="ic">⌖</span>Nmap scanner<span class="nb" id="nb-nmap"></span></button>
+    <button class="tab-btn" data-tab="intel"><span class="ic">☣</span>Threat intel<span class="nb" id="nb-intel"></span></button>
+    <button class="tab-btn" data-tab="tools"><span class="ic">⚒</span>Diagnostic tools<span class="nb" id="nb-tools"></span></button>
+    <button class="tab-btn" data-tab="events"><span class="ic">☰</span>Event log<span class="nb" id="nb-events"></span></button>
+    <div class="side-group">Manage</div>
+    <button class="tab-btn" data-tab="fixes"><span class="ic">✚</span>Quick fixes<span class="nb" id="nb-fixes"></span></button>
+    <button class="tab-btn" data-tab="history"><span class="ic">⟲</span>History &amp; schedule<span class="nb" id="nb-history"></span></button>
+    <button class="tab-btn" data-tab="settings"><span class="ic">⚙</span>Settings<span class="nb" id="nb-settings"></span></button>
+  </nav>
+
 <main>
-  <!-- ============================ DIAGNOSE ============================ -->
-  <section id="tab-diag" class="tab active">
+  <!-- ============================ OVERVIEW ============================ -->
+  <section id="tab-home" class="tab active">
     <div class="hero">
-      <div>
-        <h1>Network health check</h1>
-        <p class="muted">Walks the path from your adapter to the router, the ISP and the open internet, then tells you where it breaks and how to fix it.</p>
-      </div>
-      <div class="hero-actions">
-        <button id="export" class="btn" disabled>Export report</button>
-        <button id="run-all" class="btn primary">Run full diagnosis</button>
-      </div>
+      <div><h1>Overview</h1><p class="muted">The latest state of your connection, this computer and your network at a glance. Run a full check-up, or open any card for details.</p></div>
+      <div class="hero-actions"><button id="home-run" class="btn primary">Run full check-up</button></div>
     </div>
+
+    <div id="home-cards" class="home-cards"></div>
+  </section>
+
+  <!-- ============================ CHECK-UP: NETWORK ============================ -->
+  <section id="tab-diag" class="tab">
+    <div class="hero">
+      <div><h1>Network</h1><p class="muted">Is the internet working, and if not, where does it break? Walks from your adapter to the router, the ISP and the open internet, then checks DNS, web access, latency, MTU and ports.</p></div>
+      <div class="hero-actions"><button id="export" class="btn" disabled>Export report</button><button id="run-all" class="btn primary">Run network check</button></div>
+    </div>
+
     <div id="verdict" class="verdict hidden"></div>
     <div id="net-changes" class="changes hidden"></div>
     <div id="facts" class="facts hidden"></div>
     <div id="checks" class="checks"></div>
   </section>
 
-  <!-- ============================ SPEED ============================ -->
+  <!-- ============================ CHECK-UP: HEALTH ============================ -->
+  <section id="tab-health" class="tab">
+    <div class="hero">
+      <div><h1>Device health</h1><p class="muted">Is this computer OK? Memory, CPU, disks and their health, battery, temperatures, drivers, crashes, startup programs and app updates.</p></div>
+      <div class="hero-actions"><button id="health-export" class="btn" disabled>Export report</button><button id="health-run" class="btn primary">Check health</button></div>
+    </div>
+
+    <div id="health-admin-note" class="note hidden"></div>
+    <div id="health-verdict" class="verdict hidden"></div>
+    <div id="health-changes" class="changes hidden"></div>
+    <div id="health-facts" class="facts hidden"></div>
+    <div id="health-checks" class="checks"></div>
+  </section>
+
+  <!-- ============================ CHECK-UP: SECURITY ============================ -->
+  <section id="tab-security" class="tab">
+    <div class="hero">
+      <div><h1>Security</h1><p class="muted">Am I safe? Firewall, antivirus, encryption, updates, exposed services, remote-access tools and malware-style autostarts on this computer, plus your router, DNS, VPN and public IP.</p></div>
+      <div class="hero-actions"><button id="sec-export" class="btn" disabled>Export report</button><button id="sec-run" class="btn primary">Check security</button></div>
+    </div>
+
+    <div id="sec-admin-note" class="note hidden"></div>
+    <div id="sec-verdict" class="verdict hidden"></div>
+    <div id="sec-changes" class="changes hidden"></div>
+    <div id="sec-facts" class="facts hidden"></div>
+    <div class="group-head"><h3>This computer</h3><span id="sec-local-sum"></span></div>
+    <div id="sec-local" class="checks"></div>
+    <div class="group-head"><h3>Network &amp; router</h3><span id="sec-net-sum"></span></div>
+    <div id="sec-net" class="checks"></div>
+  </section>
+
+  <!-- ============================ MEASURE: SPEED ============================ -->
   <section id="tab-speed" class="tab">
     <div class="hero">
-      <div>
-        <h1>Speed test</h1>
-        <p class="muted">Download, upload and latency to Cloudflare's nearest server, plus <b>bufferbloat</b>: how much latency rises when the line is busy. That rise is why calls and games lag while someone downloads. Takes about 25 seconds and uses roughly 100–1000 MB depending on your speed.</p>
-      </div>
+      <div><h1>Speed test</h1><p class="muted">Download, upload and latency to Cloudflare's nearest server, plus <b>bufferbloat</b>: how much latency rises when the line is busy, which is why calls and games lag while someone downloads. Takes about 25 seconds.</p></div>
       <div class="hero-actions"><button id="sp-stop" class="btn" disabled>Stop</button><button id="sp-run" class="btn primary">Start speed test</button></div>
     </div>
+
     <div class="sp-grid">
       <div class="sp-card"><div class="k">Download</div><div class="v" id="sp-down">—</div><div class="u">Mbps</div></div>
       <div class="sp-card"><div class="k">Upload</div><div class="v" id="sp-up">—</div><div class="u">Mbps</div></div>
@@ -74,55 +122,13 @@
     <div id="sp-history" class="panel"><div class="empty" style="border:0">No tests yet.</div></div>
   </section>
 
-  <!-- ============================ WI-FI & LAN ============================ -->
-  <section id="tab-lan" class="tab">
-    <div class="hero">
-      <div><h1>Wi-Fi &amp; LAN</h1>
-        <p class="muted">See which Wi-Fi networks you're competing with and the least crowded channel to switch your router to, and keep an inventory of every device on your network, with alerts when an unknown one shows up.</p></div>
-    </div>
-
-    <div class="group-head"><h3>Wi-Fi analyzer</h3><span id="wf-sum"></span><span class="spacer"></span><button id="wf-scan" class="btn small primary">Scan Wi-Fi</button></div>
-    <div id="wf-msg" class="notes"></div>
-    <div class="wf-charts" id="wf-charts"></div>
-    <div id="wf-table" class="panel"><div class="empty" style="border:0">Click <b>Scan Wi-Fi</b> to list nearby networks.</div></div>
-
-    <div class="group-head"><h3>Devices on your network</h3><span id="lan-sum"></span><span class="spacer"></span>
-      <button id="lan-stop" class="btn small" disabled>Stop</button><button id="lan-scan" class="btn small primary">Scan network</button></div>
-    <div class="progress hidden" id="lan-progress"><div class="bar" id="lan-bar"></div><span id="lan-pct"></span></div>
-    <div id="lan-msg" class="notes"></div>
-    <div id="lan-table" class="panel"><div class="empty" style="border:0">Click <b>Scan network</b> to find devices. The first scan becomes your baseline, and later scans flag new devices.</div></div>
-  </section>
-
-  <!-- ============================ DEVICE ============================ -->
-  <section id="tab-device" class="tab">
-    <div class="hero">
-      <div>
-        <h1>Device health &amp; security</h1>
-        <p class="muted">Checks this computer's hardware, stability and protection: disks, RAM, CPU, battery, drivers, crashes, firewall, antivirus, encryption, updates and exposed services.</p>
-      </div>
-      <div class="hero-actions">
-        <button id="dev-export" class="btn" disabled>Export report</button>
-        <button id="dev-run" class="btn primary">Check this device</button>
-      </div>
-    </div>
-    <div id="dev-admin-note" class="note hidden"></div>
-    <div id="dev-verdict" class="verdict hidden"></div>
-    <div id="dev-changes" class="changes hidden"></div>
-    <div id="dev-facts" class="facts hidden"></div>
-    <div class="group-head"><h3>Health</h3><span id="dev-health-sum"></span></div>
-    <div id="dev-health" class="checks"></div>
-    <div class="group-head"><h3>Security</h3><span id="dev-security-sum"></span></div>
-    <div id="dev-security" class="checks"></div>
-  </section>
-
-  <!-- ============================ MONITOR ============================ -->
+  <!-- ============================ MEASURE: MONITOR ============================ -->
   <section id="tab-monitor" class="tab">
     <div class="hero">
-      <div>
-        <h1>Connection monitor</h1>
-        <p class="muted">Pings your router, an internet host and your DNS server every few seconds and logs every drop. Leave it running to catch problems that only happen now and then ("it cuts out every evening"). It keeps running while you use other tabs.</p>
-      </div>
+      <div><h1>Live monitor</h1><p class="muted">Pings your router, an internet host and your DNS server every few seconds and logs every drop, so problems that only happen now and then get caught. Keeps running while you use other sections.</p></div>
+      
     </div>
+
     <div class="panel toolbar">
       <label class="field grow"><span>Internet target</span><input id="mon-target" value="1.1.1.1" spellcheck="false"></label>
       <label class="field grow"><span>DNS test name</span><input id="mon-dns" value="google.com" spellcheck="false"></label>
@@ -149,92 +155,38 @@
     <div id="mon-incidents" class="panel"><div class="empty" style="border:0">No incidents yet.</div></div>
   </section>
 
-  <!-- ============================ INTEL ============================ -->
-  <section id="tab-intel" class="tab">
+  <!-- ============================ INVESTIGATE: WI-FI ============================ -->
+  <section id="tab-wifi" class="tab">
     <div class="hero">
-      <div><h1>Threat intel</h1>
-        <p class="muted">Check IPs, domains, URLs and file hashes against VirusTotal, AbuseIPDB, abuse.ch (ThreatFox, URLhaus, MalwareBazaar) and DNS blocklists. Defanged input like <code>hxxps://evil[.]com</code> is fine. Up to 25 at a time.</p></div>
+      <div><h1>Wi-Fi analyzer</h1><p class="muted">Nearby networks, how crowded each channel is, and the best channel to set on your router.</p></div>
+      <div class="hero-actions"><span id="wf-sum"></span><button id="wf-scan" class="btn primary">Scan Wi-Fi</button></div>
     </div>
-    <div class="panel ioc-box">
-      <textarea id="ioc-in" rows="5" spellcheck="false" placeholder="One per line, e.g.&#10;45.95.147.236&#10;hxxp://malicious[.]example/payload.exe&#10;44d88612fea8a8f36de82e1278abb02f"></textarea>
-      <div class="actions"><span class="muted small" id="ioc-keys"></span><span class="spacer"></span><button id="ioc-stop" class="btn" disabled>Stop</button><button id="ioc-run" class="btn primary">Check</button></div>
-    </div>
-    <div id="ioc-out" class="ioc-out"></div>
-    <details class="panel settings" id="settings">
-      <summary><b>API keys</b> <span class="muted small">All free. Stored only on this computer, in the NetDoctor data folder.</span></summary>
-      <div class="key-grid">
-        <label class="field"><span>VirusTotal <a href="https://www.virustotal.com/gui/join-us" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-virustotal" autocomplete="off"></label>
-        <label class="field"><span>AbuseIPDB <a href="https://www.abuseipdb.com/register" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-abuseipdb" autocomplete="off"></label>
-        <label class="field"><span>abuse.ch Auth-Key <a href="https://auth.abuse.ch/" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-abusech" autocomplete="off"></label>
-        <label class="field"><span>NVD (faster CVE lookups) <a href="https://nvd.nist.gov/developers/request-an-api-key" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-nvd" autocomplete="off"></label>
-      </div>
-      <div class="actions"><span class="muted small" id="key-dir"></span><span class="spacer"></span><button id="key-save" class="btn primary">Save keys</button></div>
-    </details>
+
+    <div id="wf-msg" class="notes"></div>
+    <div class="wf-charts" id="wf-charts"></div>
+    <div id="wf-table" class="panel"><div class="empty" style="border:0">Click <b>Scan Wi-Fi</b> to list nearby networks.</div></div>
   </section>
 
-  <!-- ============================ HISTORY ============================ -->
-  <section id="tab-history" class="tab">
+  <!-- ============================ INVESTIGATE: LAN ============================ -->
+  <section id="tab-lan" class="tab">
     <div class="hero">
-      <div><h1>History &amp; scheduled checks</h1>
-        <p class="muted">Every network/device diagnosis, nmap scan and speed test is saved. Pick any two of the same kind to see what changed. Scheduled checks run in the background while NetDoctor is open and notify you when something new breaks.</p></div>
+      <div><h1>LAN devices</h1><p class="muted">Every device on your network, with manufacturer and name. The first scan becomes your baseline, and later scans flag anything new. Label the devices you recognise.</p></div>
+      <div class="hero-actions"><button id="lan-stop" class="btn" disabled>Stop</button><button id="lan-scan" class="btn primary">Scan network</button></div>
     </div>
-    <div class="panel sched">
-      <div class="sched-row">
-        <label class="switch"><input type="checkbox" id="sc-on"> <b>Scheduled checks</b></label>
-        <label class="field inline"><span>Every</span><select id="sc-int">
-          <option value="15">15 min</option><option value="30">30 min</option><option value="60" selected>1 hour</option><option value="180">3 hours</option><option value="360">6 hours</option><option value="1440">24 hours</option></select></label>
-        <label><input type="checkbox" id="sc-net" checked> Network</label>
-        <label><input type="checkbox" id="sc-dev"> Device</label>
-        <label title="Windows toast / macOS notification / notify-send"><input type="checkbox" id="sc-desk" checked> Desktop notifications</label>
-        <span class="spacer"></span><button id="sc-run" class="btn small">Run now</button>
-      </div>
-      <div id="sc-status" class="muted small"></div>
-    </div>
-    <div class="group-head"><h3>Saved runs</h3>
-      <select id="h-kind" class="small-select"><option value="">All</option><option value="network">Network</option><option value="device">Device</option><option value="nmap">Nmap</option><option value="speed">Speed</option></select>
-      <span class="spacer"></span><button id="h-cmp" class="btn small primary" disabled>Compare selected</button></div>
-    <div id="h-list" class="panel"><div class="empty" style="border:0">Nothing saved yet.</div></div>
-    <div id="h-view"></div>
+
+    <div class="lan-sumrow"><span id="lan-sum"></span></div>
+    <div class="progress hidden" id="lan-progress"><div class="bar" id="lan-bar"></div><span id="lan-pct"></span></div>
+    <div id="lan-msg" class="notes"></div>
+    <div id="lan-table" class="panel"><div class="empty" style="border:0">Click <b>Scan network</b> to find devices.</div></div>
   </section>
 
-  <!-- ============================ TOOLS ============================ -->
-  <section id="tab-tools" class="tab">
-    <div class="panel toolbar">
-      <label class="field">
-        <span>Tool</span>
-        <select id="tool-sel">
-          <option value="ping">Ping</option>
-          <option value="traceroute">Traceroute</option>
-          <option value="dns">DNS lookup</option>
-          <option value="port">TCP port check</option>
-          <option value="http">HTTP / TLS check</option>
-          <option value="arp">ARP / neighbour table</option>
-          <option value="eventlog">Event log: top errors</option>
-        </select>
-      </label>
-      <label class="field grow" id="tool-target-wrap">
-        <span id="tool-target-label">Host</span>
-        <input id="tool-target" placeholder="e.g. 1.1.1.1 or example.com" autocomplete="off" spellcheck="false">
-      </label>
-      <div id="tool-opts" class="tool-opts"></div>
-      <div class="actions">
-        <button id="tool-stop" class="btn" disabled>Stop</button>
-        <button id="tool-run" class="btn primary">Run</button>
-      </div>
-    </div>
-    <p class="hint" id="tool-hint"></p>
-    <details id="qf-wrap" class="panel qf-wrap hidden">
-      <summary><b>Quick fixes</b> <span class="muted small">One-click repairs. Click a button twice to confirm. Output appears in the console below.</span></summary>
-      <div id="qf-grid" class="qf-grid"></div>
-    </details>
-    <div class="console-wrap">
-      <div class="console-head"><code id="tool-cmd" class="muted">no command run yet</code><button class="btn small ghost" id="tool-clear">Clear</button></div>
-      <pre id="tool-out" class="console"></pre>
-    </div>
-  </section>
-
-  <!-- ============================ NMAP ============================ -->
+  <!-- ============================ INVESTIGATE: NMAP ============================ -->
   <section id="tab-nmap" class="tab">
+    <div class="hero">
+      <div><h1>Nmap scanner</h1><p class="muted">Port and service scanning with presets, live progress, readable results, CVE lookups and HTML/XML reports.</p></div>
+      
+    </div>
+
     <div id="nmap-missing" class="notice hidden"></div>
     <div class="nmap-grid">
       <form id="nmap-form" class="panel nmap-form" autocomplete="off" onsubmit="return false">
@@ -355,7 +307,142 @@
     </div>
     <p class="legal">Only scan hosts and networks you own or have explicit permission to test.</p>
   </section>
+
+  <!-- ============================ INVESTIGATE: INTEL ============================ -->
+  <section id="tab-intel" class="tab">
+    <div class="hero">
+      <div><h1>Threat intel</h1><p class="muted">Check IPs, domains, URLs and file hashes against VirusTotal, AbuseIPDB, abuse.ch (ThreatFox, URLhaus, MalwareBazaar) and DNS blocklists. Defanged input like <code>hxxps://evil[.]com</code> works. Up to 25 at a time.</p></div>
+      
+    </div>
+
+    <div class="panel ioc-box">
+      <textarea id="ioc-in" rows="5" spellcheck="false" placeholder="One per line, e.g.&#10;45.95.147.236&#10;hxxp://malicious[.]example/payload.exe&#10;44d88612fea8a8f36de82e1278abb02f"></textarea>
+      <div class="actions"><span class="muted small" id="ioc-keys"></span><span class="spacer"></span><button id="ioc-stop" class="btn" disabled>Stop</button><button id="ioc-run" class="btn primary">Check</button></div>
+    </div>
+    <div id="ioc-out" class="ioc-out"></div>
+  </section>
+
+  <!-- ============================ INVESTIGATE: TOOLS ============================ -->
+  <section id="tab-tools" class="tab">
+    <div class="hero">
+      <div><h1>Diagnostic tools</h1><p class="muted">Ping, traceroute, DNS lookup, TCP port check, HTTP/TLS check and the ARP table, with live output.</p></div>
+      
+    </div>
+
+    <div class="panel toolbar">
+      <label class="field">
+        <span>Tool</span>
+        <select id="tool-sel">
+          <option value="ping">Ping</option>
+          <option value="traceroute">Traceroute</option>
+          <option value="dns">DNS lookup</option>
+          <option value="port">TCP port check</option>
+          <option value="http">HTTP / TLS check</option>
+          <option value="arp">ARP / neighbour table</option>
+        </select>
+      </label>
+      <label class="field grow" id="tool-target-wrap">
+        <span id="tool-target-label">Host</span>
+        <input id="tool-target" placeholder="e.g. 1.1.1.1 or example.com" autocomplete="off" spellcheck="false">
+      </label>
+      <div id="tool-opts" class="tool-opts"></div>
+      <div class="actions">
+        <button id="tool-stop" class="btn" disabled>Stop</button>
+        <button id="tool-run" class="btn primary">Run</button>
+      </div>
+    </div>
+    <p class="hint" id="tool-hint"></p>
+    <div class="console-wrap">
+      <div class="console-head"><code id="tool-cmd" class="muted">no command run yet</code><button class="btn small ghost" id="tool-clear">Clear</button></div>
+      <pre id="tool-out" class="console"></pre>
+    </div>
+  </section>
+
+  <!-- ============================ INVESTIGATE: EVENT LOG ============================ -->
+  <section id="tab-events" class="tab">
+    <div class="hero">
+      <div><h1>Event log</h1><p class="muted">The most frequent errors in the Windows event log (or the Linux journal), grouped and explained. Recurring errors are the ones worth fixing.</p></div>
+      <div class="hero-actions"><label class="field inline"><span>Last</span><select id="ev-days"><option value="1">1 day</option><option value="7" selected>7 days</option><option value="14">14 days</option><option value="30">30 days</option></select></label><button id="ev-run" class="btn primary">Read event log</button></div>
+    </div>
+
+    <div class="console-wrap">
+      <div class="console-head"><code id="ev-cmd" class="muted">not run yet</code></div>
+      <pre id="ev-out" class="console"></pre>
+    </div>
+  </section>
+
+  <!-- ============================ MANAGE: FIXES ============================ -->
+  <section id="tab-fixes" class="tab">
+    <div class="hero">
+      <div><h1>Quick fixes</h1><p class="muted">One-click repairs. Click a button once to arm it and again to run it. The same fixes also appear on failing checks.</p></div>
+      
+    </div>
+
+    <div id="qf-grid" class="qf-grid"></div>
+    <div class="console-wrap" style="margin-top:14px">
+      <div class="console-head"><code id="qf-cmd" class="muted">no fix run yet</code></div>
+      <pre id="qf-out" class="console" style="min-height:200px"></pre>
+    </div>
+  </section>
+
+  <!-- ============================ MANAGE: HISTORY ============================ -->
+  <section id="tab-history" class="tab">
+    <div class="hero">
+      <div><h1>History &amp; schedule</h1><p class="muted">Every check-up, nmap scan and speed test is saved. Pick any two of the same kind to see what changed. Scheduled checks run in the background while NetDoctor is open and notify you when something new breaks.</p></div>
+      
+    </div>
+
+    <div class="panel sched">
+      <div class="sched-row">
+        <label class="switch"><input type="checkbox" id="sc-on"> <b>Scheduled checks</b></label>
+        <label class="field inline"><span>Every</span><select id="sc-int">
+          <option value="15">15 min</option><option value="30">30 min</option><option value="60" selected>1 hour</option><option value="180">3 hours</option><option value="360">6 hours</option><option value="1440">24 hours</option></select></label>
+        <label><input type="checkbox" id="sc-net" checked> Network</label>
+        <label><input type="checkbox" id="sc-health"> Device health</label>
+        <label><input type="checkbox" id="sc-sec"> Security</label>
+        <label title="Windows toast / macOS notification / notify-send"><input type="checkbox" id="sc-desk" checked> Desktop notifications</label>
+        <span class="spacer"></span><button id="sc-run" class="btn small">Run now</button>
+      </div>
+      <div id="sc-status" class="muted small"></div>
+    </div>
+    <div class="group-head"><h3>Saved runs</h3>
+      <select id="h-kind" class="small-select"><option value="">All</option><option value="network">Network</option><option value="health">Device health</option><option value="security">Security</option><option value="nmap">Nmap</option><option value="speed">Speed</option><option value="device">Device (older runs)</option></select>
+      <span class="spacer"></span><button id="h-cmp" class="btn small primary" disabled>Compare selected</button></div>
+    <div id="h-list" class="panel"><div class="empty" style="border:0">Nothing saved yet.</div></div>
+    <div id="h-view"></div>
+  </section>
+
+  <!-- ============================ MANAGE: SETTINGS ============================ -->
+  <section id="tab-settings" class="tab">
+    <div class="hero">
+      <div><h1>Settings</h1><p class="muted">API keys, updates and where NetDoctor keeps its data.</p></div>
+      
+    </div>
+
+    <div class="group-head"><h3>Threat-intel API keys</h3><span class="muted small">All free. Stored only on this computer.</span></div>
+    <div class="panel settings-box">
+      <div class="key-grid">
+        <label class="field"><span>VirusTotal <a href="https://www.virustotal.com/gui/join-us" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-virustotal" autocomplete="off"></label>
+        <label class="field"><span>AbuseIPDB <a href="https://www.abuseipdb.com/register" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-abuseipdb" autocomplete="off"></label>
+        <label class="field"><span>abuse.ch Auth-Key <a href="https://auth.abuse.ch/" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-abusech" autocomplete="off"></label>
+        <label class="field"><span>NVD (faster CVE lookups) <a href="https://nvd.nist.gov/developers/request-an-api-key" target="_blank" rel="noopener">get key</a></span><input type="password" id="key-nvd" autocomplete="off"></label>
+      </div>
+      <div class="actions"><span class="spacer"></span><button id="key-save" class="btn primary">Save keys</button></div>
+    </div>
+    <div class="group-head"><h3>Updates</h3><span class="spacer"></span><button class="btn small" id="set-upd-check">Check for updates</button></div>
+    <div class="panel settings-box">
+      <p class="muted small" style="margin-top:0">The repo is private, so the .exe and ZIP installs need a token to download updates: GitHub → Settings → Developer settings → <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained tokens</a> → only this repository → Repository permissions → <b>Contents: Read-only</b>. A <code>git clone</code> install uses your normal git login instead.</p>
+      <div class="key-grid">
+        <label class="field"><span>Repository</span><input id="upd-repo" placeholder="owner/name" spellcheck="false"></label>
+        <label class="field"><span>GitHub token</span><input id="upd-token" type="password" autocomplete="off"></label>
+      </div>
+      <div class="actions"><span class="spacer"></span><button id="upd-save" class="btn primary">Save</button></div>
+    </div>
+    <div class="group-head"><h3>About</h3></div>
+    <div class="panel settings-box"><div id="about" class="about"></div></div>
+  </section>
 </main>
+</div>
 
 <div id="upd-modal" class="modal hidden">
   <div class="modal-box panel">
@@ -365,15 +452,7 @@
     <div id="upd-changes" class="upd-changes"></div>
     <pre id="upd-log" class="console hidden" style="min-height:0;max-height:220px"></pre>
     <div class="actions" style="margin-top:12px"><span class="spacer" style="flex:1"></span><button id="upd-check" class="btn">Check now</button><button id="upd-apply" class="btn primary" disabled>Update &amp; restart</button></div>
-    <details id="upd-cfg" class="upd-cfg">
-      <summary>Repository &amp; GitHub token</summary>
-      <p class="muted small">The repo is private, so the .exe and ZIP installs need a token to download updates: GitHub → Settings → Developer settings → <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener">Fine-grained tokens</a> → only this repository → Repository permissions → <b>Contents: Read-only</b>. A <code>git clone</code> install uses your normal git login instead.</p>
-      <div class="key-grid">
-        <label class="field"><span>Repository</span><input id="upd-repo" placeholder="owner/name" spellcheck="false"></label>
-        <label class="field"><span>GitHub token</span><input id="upd-token" type="password" autocomplete="off"></label>
-      </div>
-      <div class="actions"><span class="spacer" style="flex:1"></span><button id="upd-save" class="btn small primary">Save</button></div>
-    </details>
+    <p class="muted small" style="margin:12px 0 0">Repository and GitHub token: <a href="#settings" class="goto" data-goto="settings">Settings → Updates</a>.</p>
   </div>
 </div>
 <div id="toast" class="toast"></div>

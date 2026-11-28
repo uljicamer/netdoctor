@@ -59,7 +59,14 @@ $$(".tab-btn").forEach(b => b.onclick = () => {
   $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
   location.hash = b.dataset.tab;
 });
-if (location.hash) { const b = $(`.tab-btn[data-tab="${location.hash.slice(1)}"]`); if (b) b.click(); }
+function gotoTab(t) { const b = $(`.tab-btn[data-tab="${t}"]`); if (b) b.click(); }
+document.addEventListener("click", e => {
+  const g = e.target.closest(".goto"); if (g) { e.preventDefault(); $("#upd-modal").classList.add("hidden"); gotoTab(g.dataset.goto); }
+});
+$("#nav-toggle").onclick = () => $("#side").classList.toggle("open");
+$$(".tab-btn").forEach(b => b.addEventListener("click", () => { $("#side").classList.remove("open"); window.scrollTo(0, 0); }));
+const TAB_ALIASES = { device: "health" };
+window.addEventListener("hashchange", () => { let t = location.hash.slice(1); t = TAB_ALIASES[t] || t; if (t && $(`#tab-${t}`) && !$(`#tab-${t}`).classList.contains("active")) gotoTab(t); });
 
 // ---------------------------------------------------------------- info
 async function loadInfo() {
@@ -71,9 +78,11 @@ async function loadInfo() {
     `<span class="chip ${INFO.nmap ? "good" : "bad"}">${INFO.nmap ? "nmap " + esc(INFO.nmap) : "nmap missing"}</span>`,
   ].join("");
   if (!INFO.admin) {
-    const n = $("#dev-admin-note");
-    n.textContent = `Running without admin rights: disk wear/temperature, some security settings and full log access will be limited. Restart NetDoctor ${INFO.oskey === "win" ? "with \"Run as admin\"" : "with sudo"} for complete results.`;
-    n.classList.remove("hidden");
+    for (const id of ["#health-admin-note", "#sec-admin-note"]) {
+      const n = $(id);
+      n.textContent = `Running without admin rights: disk wear/temperature, some security settings and full log access will be limited. Restart NetDoctor ${INFO.oskey === "win" ? "with \"Run as admin\"" : "with sudo"} for complete results.`;
+      n.classList.remove("hidden");
+    }
   }
   if (!INFO.nmap) {
     const how = {
@@ -220,7 +229,7 @@ function Suite(o) {
     }
     el.classList.toggle("open", r.status === "fail" || r.status === "warn");
   };
-  S.refresh = () => { S.renderFacts(); S.renderVerdict(); S.after?.(S); };
+  S.refresh = () => { S.renderFacts(); S.renderVerdict(); S.after?.(S); navBadge(S); };
   S.runAll = async () => {
     if (S.running) return;
     S.running = true;
@@ -228,15 +237,16 @@ function Suite(o) {
     S.runBtn.disabled = true; S.exportBtn.disabled = true; S.runBtn.textContent = "Checking…";
     S.results = {};
     S.checks.forEach(c => { S.setStatus(c.id, "idle"); const el = $("#chk-" + c.id); el.classList.remove("open"); $(".chk-sum", el).textContent = c.desc; $(".chk-ms", el).textContent = ""; });
-    const v = S.verdictEl; v.className = "verdict running";
+    const v = S.verdictEl; v.className = "verdict running"; navBadge(S, "run");
     for (let i = 0; i < S.checks.length; i++) {
       v.innerHTML = `<div class="v-icon">⋯</div><div><h2>Running check ${i + 1} of ${S.checks.length}</h2><p>${esc(S.checks[i].name)}</p></div>`;
       await S.runOne(S.checks[i].id);
       S.renderFacts(); S.after?.(S);
     }
     S.lastRun = new Date();
-    S.renderVerdict();
-    afterSuiteRun(S);
+    S.renderVerdict(); navBadge(S);
+    await afterSuiteRun(S);
+    if ($("#tab-home").classList.contains("active")) renderHome();
     S.running = false;
     S.runBtn.disabled = false; S.exportBtn.disabled = false; S.runBtn.textContent = "Run again";
   };
@@ -254,7 +264,7 @@ function Suite(o) {
     const lines = [`NetDoctor ${S.title} report: ${(S.lastRun || new Date()).toLocaleString()}`, `Host: ${INFO.hostname}  OS: ${INFO.os}`, ""];
     lines.push("VERDICT: " + ($("h2", S.verdictEl)?.textContent || ""), $("p", S.verdictEl)?.textContent || "", "");
     for (const g of S.groups) {
-      if (S.groups.length > 1) lines.push(`==== ${g.toUpperCase()} ====`, "");
+      if (S.groups.length > 1) lines.push(`==== ${({ security: "THIS COMPUTER", netsec: "NETWORK & ROUTER" })[g] || g.toUpperCase()} ====`, "");
       for (const c of S.checks.filter(c => c.group === g)) {
         const r = S.results[c.id]; if (!r) continue;
         lines.push(`[${r.status.toUpperCase()}] ${c.name}`, `    ${r.summary}`);
@@ -266,6 +276,17 @@ function Suite(o) {
     download(lines.join("\n"), `netdoctor-${S.title.toLowerCase()}-${stamp()}.txt`, "text/plain");
   };
   return S;
+}
+
+function navBadge(S, mode) {
+  const id = { Network: "diag", Health: "health", Security: "security" }[S.title];
+  const el = $("#nb-" + id); if (!el) return;
+  if (mode === "run") { el.className = "nb run"; el.textContent = "…"; return; }
+  const sts = S.checks.map(c => S.results[c.id]?.status).filter(Boolean);
+  if (!sts.length) { el.textContent = ""; return; }
+  const f = sts.filter(x => x === "fail").length, w = sts.filter(x => x === "warn").length;
+  el.className = "nb " + (f ? "fail" : w ? "warn" : "ok"); el.textContent = f || w || "✓";
+  el.title = f ? `${f} problem(s)` : w ? `${w} warning(s)` : "all good";
 }
 
 function stamp() { return new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-"); }
@@ -286,7 +307,7 @@ const NET = Suite({
     return [
       ["Local IP", d("interfaces").local_ip], ["Interface", d("interfaces").interface], ["Gateway", d("interfaces").gateway],
       ["DNS servers", (d("dns").servers || []).slice(0, 3).join(", ")], ["Public IP", d("https").public_ip], ["Country", d("https").country],
-      ["Latency", lat?.avg != null ? `${lat.avg} ms` : null], ["Router", d("router").model], ["Wi-Fi", d("wifi").ssid ? `${d("wifi").ssid} (${d("wifi").signal}%)` : null], ["MTU", d("mtu").mtu],
+      ["Latency", lat?.avg != null ? `${lat.avg} ms` : null], ["Wi-Fi", d("wifi").ssid ? `${d("wifi").ssid} (${d("wifi").signal}%)` : null], ["MTU", d("mtu").mtu],
     ];
   },
   verdict: S => {
@@ -304,45 +325,59 @@ const NET = Suite({
   },
 });
 
-// ---- Device suite
-function secScore(S) {
-  const w = { pass: 1, info: 1, warn: 0.5, fail: 0 };
-  const rs = S.checks.filter(c => c.group === "security").map(c => S.results[c.id]?.status).filter(st => st in w);
-  return rs.length ? Math.round(100 * rs.reduce((a, st) => a + w[st], 0) / rs.length) : null;
+// ---- Device health suite
+function sumChips(S, groups) {
+  const cs = S.checks.filter(c => groups.includes(c.group)).map(c => S.results[c.id]?.status);
+  const f = cs.filter(x => x === "fail").length, w = cs.filter(x => x === "warn").length, done = cs.filter(Boolean).length;
+  return !done ? "" : (f ? `<span class="chip bad-red">${f} problem${f > 1 ? "s" : ""}</span>` : "") + (w ? `<span class="chip bad">${w} warning${w > 1 ? "s" : ""}</span>` : "") + (!f && !w ? `<span class="chip good">all good</span>` : "");
 }
-const DEV = Suite({
-  title: "Device", groups: ["health", "security"], lists: { health: $("#dev-health"), security: $("#dev-security") },
-  verdictEl: $("#dev-verdict"), factsEl: $("#dev-facts"), runBtn: $("#dev-run"), exportBtn: $("#dev-export"),
+function genericVerdict(S, okTitle, okText) {
+  const st = id => S.results[id]?.status;
+  const fails = S.checks.filter(c => st(c.id) === "fail"), warns = S.checks.filter(c => st(c.id) === "warn");
+  if (fails.length) return ["fail", "✕", `${fails.length} problem${fails.length > 1 ? "s" : ""} need attention`, `Problems: ${fails.map(c => c.name).join(", ")}${warns.length ? `. Warnings: ${warns.map(c => c.name).join(", ")}` : ""}.`];
+  if (warns.length) return ["warn", "!", "Mostly fine, a few things to tidy up", `Warnings: ${warns.map(c => c.name).join(", ")}.`];
+  return ["pass", "✓", okTitle, okText];
+}
+const HEALTH = Suite({
+  title: "Health", groups: ["health"], lists: { health: $("#health-checks") },
+  verdictEl: $("#health-verdict"), factsEl: $("#health-facts"), runBtn: $("#health-run"), exportBtn: $("#health-export"),
   facts: S => {
     const d = id => S.results[id]?.data || {};
-    const sc = secScore(S);
     return [
       ["Model", d("sysinfo").model], ["OS", d("sysinfo").os], ["CPU", d("sysinfo").cpu], ["RAM", d("sysinfo").ram_h],
       ["Uptime", d("sysinfo").uptime_h], ["RAM used", d("memory").used_pct != null ? d("memory").used_pct + "%" : null],
-      ["System drive free", d("disks").system_free], ["Hottest sensor", d("temps").max_c != null ? Math.round(d("temps").max_c) + " °C" : null], ["Battery health", d("battery").health != null ? d("battery").health + "%" : null],
-      ["Security score", sc != null ? sc + " / 100" : null],
+      ["System drive free", d("disks").system_free], ["Hottest sensor", d("temps").max_c != null ? Math.round(d("temps").max_c) + " °C" : null],
+      ["Battery health", d("battery").health != null ? d("battery").health + "%" : null],
     ];
   },
-  after: S => {
-    for (const g of ["health", "security"]) {
-      const cs = S.checks.filter(c => c.group === g).map(c => S.results[c.id]?.status);
-      const f = cs.filter(x => x === "fail").length, w = cs.filter(x => x === "warn").length, done = cs.filter(Boolean).length;
-      $(`#dev-${g}-sum`).innerHTML = !done ? "" :
-        (f ? `<span class="chip bad-red">${f} problem${f > 1 ? "s" : ""}</span>` : "") + (w ? `<span class="chip bad">${w} warning${w > 1 ? "s" : ""}</span>` : "") +
-        (!f && !w ? `<span class="chip good">all good</span>` : "") + (g === "security" && secScore(S) != null ? `<span class="chip">score ${secScore(S)}/100</span>` : "");
-    }
-  },
   verdict: S => {
-    const by = g => S.checks.filter(c => c.group === g);
-    const st = id => S.results[id]?.status;
-    const fails = S.checks.filter(c => st(c.id) === "fail"), warns = S.checks.filter(c => st(c.id) === "warn");
-    const sc = secScore(S);
-    if (st("smart") === "fail") return ["fail", "✕", "A drive is failing: back up now", "The disk health check found a failing or erroring drive. Copy your important files off it before anything else."];
-    if (fails.length) return ["fail", "✕", `${fails.length} problem${fails.length > 1 ? "s" : ""} need attention`, `Problems: ${fails.map(c => c.name).join(", ")}${warns.length ? `. Warnings: ${warns.map(c => c.name).join(", ")}` : ""}. Security score ${sc ?? "?"}/100.`];
-    if (warns.length) return ["warn", "!", "Mostly fine, a few things to tidy up", `Warnings: ${warns.map(c => c.name).join(", ")}. Security score ${sc ?? "?"}/100.`];
-    return ["pass", "✓", "Device is healthy and well protected", `No hardware, stability or security problems found. Security score ${sc ?? "?"}/100.`];
+    if (S.results.smart?.status === "fail") return ["fail", "✕", "A drive is failing: back up now", "The disk health check found a failing or erroring drive. Copy your important files off it before anything else."];
+    return genericVerdict(S, "This computer is healthy", "No hardware, stability or maintenance problems found.");
   },
 });
+
+// ---- Security suite (this computer + network & router)
+function secScore(S = SEC) {
+  const w = { pass: 1, info: 1, warn: 0.5, fail: 0 };
+  const rs = S.checks.map(c => S.results[c.id]?.status).filter(st => st in w);
+  return rs.length ? Math.round(100 * rs.reduce((a, st) => a + w[st], 0) / rs.length) : null;
+}
+const SEC = Suite({
+  title: "Security", groups: ["security", "netsec"], lists: { security: $("#sec-local"), netsec: $("#sec-net") },
+  verdictEl: $("#sec-verdict"), factsEl: $("#sec-facts"), runBtn: $("#sec-run"), exportBtn: $("#sec-export"),
+  facts: S => {
+    const d = id => S.results[id]?.data || {};
+    const sc = secScore(S);
+    return [["Security score", sc != null ? sc + " / 100" : null], ["Public IP", d("ipreputation").ip || d("vpn").public_ip], ["Router", d("router").model], ["DNS exits via", d("dnsprivacy").resolver_egress]];
+  },
+  after: S => { $("#sec-local-sum").innerHTML = sumChips(S, ["security"]); $("#sec-net-sum").innerHTML = sumChips(S, ["netsec"]); },
+  verdict: S => {
+    const v = genericVerdict(S, "Well protected", "No security problems found on this computer or your network.");
+    const sc = secScore(S); if (sc != null) v[3] += ` Security score ${sc}/100.`;
+    return v;
+  },
+});
+const SUITES = { network: NET, health: HEALTH, security: SEC };
 
 // ---------------------------------------------------------------- speed test
 const SP = { job: null, pts: [], phase: null };
@@ -647,8 +682,6 @@ const TOOLS = {
            <label class="field"><span>Timeout (s)</span><input id="o-timeout" type="number" step="0.5" min="0.5" max="10" value="2"></label>` },
   http: { label: "URL", ph: "https://example.com", hint: "Follows redirects hop by hop, shows status codes, key headers, and TLS certificate details.", opts: "" },
   arp: { label: "", ph: "", hint: "Devices this machine has recently talked to on the local network (IP ↔ MAC). Run an nmap ping sweep first to populate it.", opts: "", noTarget: true },
-  eventlog: { label: "", ph: "", noTarget: true, hint: "The most frequent errors in the Windows event log (or Linux journal), grouped and explained. Recurring errors are the ones worth fixing.",
-    opts: `<label class="field"><span>Last days</span><select id="o-days"><option>1</option><option selected>7</option><option>14</option><option>30</option></select></label>` },
 };
 let toolJob = null;
 
@@ -697,14 +730,27 @@ function renderQuickFixes() {
     const card = document.createElement("div"); card.className = "qf";
     card.innerHTML = `<div><b>${esc(f.label)}</b>${f.admin ? ' <span class="tag">admin</span>' : ""}${f.long ? ' <span class="tag">slow</span>' : ""}</div><div class="muted small">${esc(f.desc)}</div>`;
     card.appendChild(fixButton(f.id, async fid => {
-      $("#tool-cmd").textContent = "⚡ " + f.label;
-      await runFix(fid, $("#tool-out"), busy => { $$("#qf-grid button").forEach(x => x.disabled = busy || x.title.includes("Needs admin")); $("#tool-run").disabled = busy; });
+      $("#qf-cmd").textContent = "⚡ " + f.label;
+      await runFix(fid, $("#qf-out"), busy => { $$("#qf-grid button").forEach(x => x.disabled = busy || x.title.includes("Needs admin")); });
     }));
     $("button", card).textContent = $("button", card).disabled ? "🔒 Needs admin" : "Run";
     grid.appendChild(card);
   });
-  $("#qf-wrap").classList.toggle("hidden", !Object.keys(FIXES).length);
+  if (!Object.keys(FIXES).length) grid.innerHTML = `<div class="empty">No one-click fixes are available on this system.</div>`;
 }
+
+$("#ev-run").onclick = async () => {
+  const out = $("#ev-out"); out.textContent = ""; $("#ev-run").disabled = true;
+  const t0 = performance.now();
+  try {
+    await stream("/api/tool", { tool: "eventlog", opts: { days: $("#ev-days").value } }, ev => {
+      if (ev.type === "start") $("#ev-cmd").textContent = ev.cmd;
+      else if (ev.type === "line") consoleAppend(out, ev.text, ev.text.trim().startsWith("→") ? "ok-line" : null);
+      else if (ev.type === "end") consoleAppend(out, `[done · ${((performance.now() - t0) / 1000).toFixed(1)}s]`, "sys-line");
+    });
+  } catch (e) { consoleAppend(out, "Error: " + e.message, "err-line"); }
+  $("#ev-run").disabled = false;
+};
 
 $("#tool-run").onclick = runTool;
 $("#tool-target").onkeydown = e => { if (e.key === "Enter") runTool(); };
@@ -993,8 +1039,8 @@ async function loadSettings() {
   const s = await api("/api/settings");
   for (const k of Object.keys(s.names)) { const el = $("#key-" + k); if (el) { el.value = ""; el.placeholder = s.keys[k] ? "saved ✓ (type to replace, or clear and save to remove)" : "not set"; } }
   const have = Object.entries(s.keys).filter(([, v]) => v).map(([k]) => s.names[k].split(" (")[0]);
-  $("#ioc-keys").textContent = have.length ? "Using: " + have.join(", ") + " + DNS blocklists" : "No API keys yet: only DNS blocklists will be checked. Add free keys under API keys below.";
-  $("#key-dir").textContent = "Data folder: " + s.data_dir;
+  $("#ioc-keys").innerHTML = have.filter(x => x !== "GitHub token").length ? "Using: " + esc(have.filter(x => x !== "GitHub token").join(", ")) + " + DNS blocklists" : `No API keys yet, so only DNS blocklists are checked. <a href="#settings" class="goto" data-goto="settings">Add free keys in Settings</a>.`;
+  window.__dataDir = s.data_dir;
   return s;
 }
 $("#key-save").onclick = async () => {
@@ -1030,7 +1076,7 @@ $("#ioc-run").onclick = async () => {
   IOC_JOB = null; $("#ioc-run").disabled = false; $("#ioc-stop").disabled = true;
 };
 $("#ioc-stop").onclick = () => IOC_JOB && api("/api/stop", { job: IOC_JOB });
-$$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "intel") loadSettings().catch(() => {}); }));
+$$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "intel") loadSettings().catch(() => {}); if (b.dataset.tab === "settings") loadSettingsPage(); }));
 
 // ---- CVE lookup for nmap results
 const CVES = {};
@@ -1098,7 +1144,7 @@ async function saveRun(kind, payload) {
 }
 async function afterSuiteRun(S) {
   const kind = S.title.toLowerCase(), payload = slimResults(S.results);
-  const box = $(kind === "network" ? "#net-changes" : "#dev-changes");
+  const box = $({ network: "#net-changes", health: "#health-changes", security: "#sec-changes" }[kind]);
   try {
     const prev = (await api("/api/history?kind=" + kind))[0];
     if (prev) { const old = await api("/api/history/get?id=" + prev.id); box.innerHTML = diffHtml(diffChecks(old.payload, payload), old.ts); box.classList.remove("hidden"); }
@@ -1122,12 +1168,13 @@ function diffNmap(a, b) {
 }
 function statsText(e) {
   const s = e.stats || {};
-  if (e.kind === "network" || e.kind === "device") return ["fail", "warn", "pass"].filter(k => s[k]).map(k => `<span class="st ${k === "pass" ? "clean" : k === "fail" ? "malicious" : "suspicious"}">${s[k]} ${k}</span>`).join(" ");
+  if (["network", "health", "security", "device"].includes(e.kind)) return ["fail", "warn", "pass"].filter(k => s[k]).map(k => `<span class="st ${k === "pass" ? "clean" : k === "fail" ? "malicious" : "suspicious"}">${s[k]} ${k}</span>`).join(" ");
   if (e.kind === "nmap") return `${s.up ?? "?"} up · ${s.open ?? "?"} open ports <span class="muted mono">${esc(s.cmd || "")}</span>`;
   if (e.kind === "speed") return `${s.down ?? "?"} ↓ / ${s.up ?? "?"} ↑ Mbps · ${s.idle_ms ?? "?"} ms · ${esc(s.grade || "")}`;
   return "";
 }
 let H_SEL = [];
+const KIND_LBL = { network: "Network", health: "Device health", security: "Security", device: "Device (older)", nmap: "Nmap", speed: "Speed" };
 async function histLoad() {
   const list = await api("/api/history" + ($("#h-kind").value ? "?kind=" + $("#h-kind").value : ""));
   H_SEL = H_SEL.filter(id => list.some(e => e.id === id));
@@ -1135,7 +1182,7 @@ async function histLoad() {
   $("#h-list").innerHTML = !list.length ? `<div class="empty" style="border:0">Nothing saved yet: run a diagnosis, scan or speed test.</div>` :
     `<table><tr><th></th><th>When</th><th>Kind</th><th>Result</th><th></th></tr>${list.slice(0, 200).map(e =>
       `<tr data-id="${esc(e.id)}" class="${H_SEL.includes(e.id) ? "sel" : ""}"><td><input type="checkbox" ${H_SEL.includes(e.id) ? "checked" : ""}></td>
-       <td class="mono">${new Date(e.ts * 1000).toLocaleString()}</td><td>${esc(e.kind)}${e.scheduled ? ' <span class="tag">scheduled</span>' : ""}</td><td>${statsText(e)}</td>
+       <td class="mono">${new Date(e.ts * 1000).toLocaleString()}</td><td>${esc(KIND_LBL[e.kind] || e.kind)}${e.scheduled ? ' <span class="tag">scheduled</span>' : ""}</td><td>${statsText(e)}</td>
        <td><button class="linkbtn h-view">view</button><button class="linkbtn h-del">delete</button></td></tr>`).join("")}</table>`;
   $$("#h-list tr[data-id]").forEach(tr => {
     const id = tr.dataset.id;
@@ -1147,7 +1194,7 @@ async function histLoad() {
 async function histView(id) {
   const e = await api("/api/history/get?id=" + id);
   let body = "";
-  if (e.kind === "network" || e.kind === "device")
+  if (["network", "health", "security", "device"].includes(e.kind))
     body = `<table><tr><th>Status</th><th>Check</th><th>Result</th></tr>${Object.entries(e.payload).map(([cid, r]) =>
       `<tr><td><span class="pill ${esc(r.status)}">${esc(r.status.toUpperCase())}</span></td><td><b>${esc(checkName(cid))}</b></td><td>${esc(r.summary)}${r.details ? `<details><summary>Raw output</summary><pre class="console" style="min-height:0">${esc(r.details)}</pre></details>` : ""}</td></tr>`).join("")}</table>`;
   else if (e.kind === "nmap") { body = `<div class="panel" style="padding:12px">${nmapBody({ cmd: e.payload.cmd, result: e.payload.result, when: new Date(e.ts * 1000) })}</div>`; }
@@ -1159,7 +1206,7 @@ $("#h-kind").onchange = () => { H_SEL = []; histLoad(); };
 $("#h-cmp").onclick = async () => {
   const [a, b] = (await Promise.all(H_SEL.map(id => api("/api/history/get?id=" + id)))).sort((x, y) => x.ts - y.ts);
   let body;
-  if (a.kind === "network" || a.kind === "device") body = diffHtml(diffChecks(a.payload, b.payload), a.ts);
+  if (["network", "health", "security", "device"].includes(a.kind)) body = diffHtml(diffChecks(a.payload, b.payload), a.ts);
   else if (a.kind === "nmap") body = diffNmap(a.payload.result, b.payload.result);
   else { const d = (k) => { const x = (b.payload[k] || 0) - (a.payload[k] || 0); return `${x >= 0 ? "+" : ""}${Math.round(x * 10) / 10}`; };
     body = `Download ${fmtMbps(a.payload.down)} → <b>${fmtMbps(b.payload.down)}</b> Mbps (${d("down")}) · Upload ${fmtMbps(a.payload.up)} → <b>${fmtMbps(b.payload.up)}</b> (${d("up")}) · Idle latency ${a.payload.idle_ms} → <b>${b.payload.idle_ms}</b> ms · Bufferbloat ${esc(a.payload.grade)} → <b>${esc(b.payload.grade)}</b>`; }
@@ -1170,7 +1217,8 @@ $("#h-cmp").onclick = async () => {
 let SC_EV = null;
 function scRender(v) {
   const c = v.cfg;
-  $("#sc-on").checked = c.enabled; $("#sc-int").value = String(c.interval_min); $("#sc-net").checked = c.suites.includes("network"); $("#sc-dev").checked = c.suites.includes("device"); $("#sc-desk").checked = c.notify_desktop;
+  $("#sc-on").checked = c.enabled; $("#sc-int").value = String(c.interval_min); $("#sc-desk").checked = c.notify_desktop;
+  $("#sc-net").checked = c.suites.includes("network"); $("#sc-health").checked = c.suites.includes("health"); $("#sc-sec").checked = c.suites.includes("security");
   const last = v.last[0];
   $("#sc-status").innerHTML = (v.running ? "● Running scheduled checks now… " : c.enabled ? `Next run ${v.next_run ? new Date(v.next_run * 1000).toLocaleTimeString() : "soon"}. ` : "Off. ") +
     (last ? `Last run ${new Date(last.ts * 1000).toLocaleString()} (${last.suite}): ${last.worse.length ? `<span class="k-local">${last.worse.length} new problem(s): ${esc(last.worse.map(w => w.name).join(", "))}</span>` : "no new problems"}.` : "") +
@@ -1189,15 +1237,15 @@ async function scPoll() {
   } catch {}
 }
 async function scSave() {
-  const suites = [$("#sc-net").checked && "network", $("#sc-dev").checked && "device"].filter(Boolean);
+  const suites = [$("#sc-net").checked && "network", $("#sc-health").checked && "health", $("#sc-sec").checked && "security"].filter(Boolean);
   try {
     if ($("#sc-on").checked && "Notification" in window && Notification.permission === "default") Notification.requestPermission();
     scRender(await api("/api/schedule", { enabled: $("#sc-on").checked, interval_min: +$("#sc-int").value, suites, notify_desktop: $("#sc-desk").checked }));
   } catch (e) { toast(e.message); scPoll().then(v => v && scRender(v)); }
 }
-["#sc-on", "#sc-int", "#sc-net", "#sc-dev", "#sc-desk"].forEach(x => $(x).onchange = scSave);
+["#sc-on", "#sc-int", "#sc-net", "#sc-health", "#sc-sec", "#sc-desk"].forEach(x => $(x).onchange = scSave);
 $("#sc-run").onclick = async () => {
-  const suites = [$("#sc-net").checked && "network", $("#sc-dev").checked && "device"].filter(Boolean);
+  const suites = [$("#sc-net").checked && "network", $("#sc-health").checked && "health", $("#sc-sec").checked && "security"].filter(Boolean);
   try { await api("/api/schedule/run", { suites }); toast("Started"); setTimeout(() => scPoll().then(v => v && scRender(v)), 800); } catch (e) { toast(e.message); }
 };
 setInterval(scPoll, 20000);
@@ -1230,7 +1278,6 @@ async function updCheck(force) {
 async function updOpen() {
   $("#upd-modal").classList.remove("hidden");
   const info = await api("/api/update/info").catch(() => ({}));
-  $("#upd-repo").value = info.repo || ""; $("#upd-token").value = ""; $("#upd-token").placeholder = info.has_token ? "saved ✓ (type to replace)" : "not set";
   updRender(info.cached, info);
   if (!info.cached) updCheck(false);
 }
@@ -1246,13 +1293,27 @@ async function waitForRestart() {
   }
   $("#upd-status").innerHTML = `<div class="note err">NetDoctor didn't come back after 60 s. Start it again manually.</div>`;
 }
+async function loadSettingsPage() {
+  try {
+    await loadSettings();
+    const info = await api("/api/update/info");
+    $("#upd-repo").value = info.repo || ""; $("#upd-token").value = ""; $("#upd-token").placeholder = info.has_token ? "saved ✓ (type to replace)" : "not set";
+    const cur = info.current || {};
+    const row = (k, v) => `<div>${k}</div><div>${v}</div>`;
+    $("#about").innerHTML = row("Version", esc(info.version) + (cur.build ? " · build " + esc(cur.build) : "") + (cur.sha ? ` · <code>${esc(cur.sha.slice(0, 7))}</code>` : "")) +
+      row("Installed as", esc(MODE_TXT[info.mode] || info.mode)) + row("Computer", esc(INFO.hostname) + " · " + esc(INFO.os)) +
+      row("Admin rights", INFO.admin ? "yes" : "no: some checks are limited") + row("nmap", INFO.nmap ? esc(INFO.nmap) : "not installed") +
+      row("Data folder", `<code>${esc(window.__dataDir || "")}</code>`);
+  } catch (e) { toast(e.message); }
+}
+$("#set-upd-check").onclick = updOpen;
 $("#upd-btn").onclick = updOpen;
 $("#upd-close").onclick = () => $("#upd-modal").classList.add("hidden");
 $("#upd-modal").onclick = e => { if (e.target.id === "upd-modal") $("#upd-modal").classList.add("hidden"); };
 $("#upd-check").onclick = () => updCheck(true);
 $("#upd-save").onclick = async () => {
   const body = { repo: $("#upd-repo").value.trim() }; if ($("#upd-token").value) body.token = $("#upd-token").value;
-  try { await api("/api/update/config", body); toast("Saved"); await updOpen(); updCheck(true); } catch (e) { toast(e.message); }
+  try { await api("/api/update/config", body); toast("Saved"); await loadSettingsPage(); api("/api/update/check", { force: true }).then(updRender).catch(() => {}); } catch (e) { toast(e.message); }
 };
 $("#upd-apply").onclick = async () => {
   const log = $("#upd-log"); log.textContent = ""; log.classList.remove("hidden");
@@ -1269,6 +1330,80 @@ $("#upd-apply").onclick = async () => {
   else { $("#upd-apply").disabled = false; $("#upd-check").disabled = false; }
 };
 
+// ---------------------------------------------------------------- overview dashboard
+function ago(ts) {
+  const s = (Date.now() / 1000) - ts;
+  return s < 90 ? "just now" : s < 3600 ? Math.round(s / 60) + " min ago" : s < 86400 ? Math.round(s / 3600) + " h ago" : Math.round(s / 86400) + " days ago";
+}
+async function suiteSnapshot(kind) {
+  const S = SUITES[kind];
+  if (S.checks.some(c => S.results[c.id])) return { results: S.results, ts: (S.lastRun?.getTime() || Date.now()) / 1000, live: true };
+  try {
+    const last = (await api("/api/history?kind=" + kind))[0];
+    if (last) { const e = await api("/api/history/get?id=" + last.id); return { results: e.payload, ts: e.ts }; }
+  } catch {}
+  return null;
+}
+function suiteCard(kind, title, tab, snap, extra = "") {
+  if (!snap) return `<div class="hcard" data-go="${tab}"><div class="ht"><span>${title}</span></div><div class="hv muted">Not checked yet</div><div class="hs">Run a full check-up, or open this section.</div></div>`;
+  const S = SUITES[kind], pseudo = { checks: S.checks, results: snap.results };
+  const [cls, , vt] = S.verdict(pseudo);
+  const probs = S.checks.map(c => ({ c, r: snap.results[c.id] })).filter(x => x.r && (x.r.status === "fail" || x.r.status === "warn"))
+    .sort((a, b) => (b.r.status === "fail") - (a.r.status === "fail"));
+  return `<div class="hcard ${cls}" data-go="${tab}"><div class="ht"><span>${title}</span>${extra}</div><div class="hv">${esc(vt)}</div>
+    ${probs.length ? `<ul class="hl">${probs.slice(0, 4).map(x => `<li class="${x.r.status === "fail" ? "f" : "w"}"><b>${esc(x.c.name)}</b>: <span class="muted">${esc(x.r.summary.length > 95 ? x.r.summary.slice(0, 92).replace(/\s+\S*$/, "") + "…" : x.r.summary)}</span></li>`).join("")}${probs.length > 4 ? `<li class="muted">+${probs.length - 4} more</li>` : ""}</ul>` : `<div class="hs">All ${Object.keys(snap.results).length} checks passed or are informational.</div>`}
+    <div class="when">${snap.live ? "This session" : "Last run"} · ${ago(snap.ts)}</div></div>`;
+}
+async function renderHome() {
+  const [net, health, sec, speeds, lan, sched, upd] = await Promise.all([
+    suiteSnapshot("network"), suiteSnapshot("health"), suiteSnapshot("security"),
+    api("/api/speed/history").catch(() => []), api("/api/lan/inventory").catch(() => ({})), api("/api/schedule").catch(() => null), api("/api/update/info").catch(() => null)]);
+  const cards = [];
+  cards.push(suiteCard("network", "Network", "diag", net));
+  cards.push(suiteCard("health", "Device health", "health", health));
+  const sc = sec ? secScore({ checks: SEC.checks, results: sec.results }) : null;
+  cards.push(suiteCard("security", "Security", "security", sec, sc != null ? `<span>score ${sc}/100</span>` : ""));
+  const sp = speeds[speeds.length - 1];
+  cards.push(sp ? `<div class="hcard ${["A+", "A", "B"].includes(sp.grade) ? "pass" : "warn"}" data-go="speed"><div class="ht"><span>Speed</span><span>bufferbloat ${esc(sp.grade)}</span></div>
+      <div class="hv">↓ ${fmtMbps(sp.down)} · ↑ ${fmtMbps(sp.up)} Mbps</div><div class="hs">Latency ${sp.idle_ms} ms idle, ${Math.max(sp.loaded_down_ms || 0, sp.loaded_up_ms || 0) || "?"} ms busy${sp.isp ? " · " + esc(sp.isp) : ""}</div>
+      <div class="when">${ago(sp.ts)}${speeds.length > 1 ? ` · previous: ↓ ${fmtMbps(speeds[speeds.length - 2].down)}` : ""}</div></div>`
+    : `<div class="hcard" data-go="speed"><div class="ht"><span>Speed</span></div><div class="hv muted">No speed test yet</div><div class="hs">About 25 seconds.</div></div>`);
+  const outN = MON.incidents.filter(i => i.kind !== "dns").length;
+  cards.push(`<div class="hcard ${MON.running ? (MON.incidents.length ? "warn" : "pass") : ""}" data-go="monitor"><div class="ht"><span>Live monitor</span><span>${MON.running ? "● running" : ""}</span></div>
+    <div class="hv${MON.started ? "" : " muted"}">${MON.started ? (MON.incidents.length ? `${MON.incidents.length} incident${MON.incidents.length > 1 ? "s" : ""}` : "No drops") : "Not running"}</div>
+    <div class="hs">${MON.started ? `${outN} outage(s), ${MON.incidents.length - outN} DNS failure(s) over ${fmtDur((MON.running ? MON.now : MON.stopped || MON.now) - MON.started)}` : "Leave it running to catch problems that only happen now and then."}</div></div>`);
+  const devs = lan.devices || [];
+  const on = devs.filter(d => d.online).length, nw = devs.filter(d => d.new).length;
+  cards.push(`<div class="hcard ${!lan.netid ? "" : nw ? "warn" : "pass"}" data-go="lan"><div class="ht"><span>LAN devices</span><span>${esc(lan.subnet || "")}</span></div>
+    <div class="hv${lan.netid ? "" : " muted"}">${lan.netid ? `${on} online${nw ? ` · ${nw} new` : ""}` : "Not scanned yet"}</div>
+    <div class="hs">${lan.netid ? `${devs.length} known device(s)${nw ? ", and unknown newcomers are flagged" : ""}` : "Find every device on your network and get alerts for new ones."}</div>
+    ${lan.last_scan ? `<div class="when">${ago(lan.last_scan)}</div>` : ""}</div>`);
+  if (sched) {
+    const c = sched.cfg, last = sched.last[0];
+    cards.push(`<div class="hcard ${c.enabled ? "info" : ""}" data-go="history"><div class="ht"><span>Scheduled checks</span></div>
+      <div class="hv${c.enabled ? "" : " muted"}">${c.enabled ? `Every ${c.interval_min >= 60 ? c.interval_min / 60 + " h" : c.interval_min + " min"}` : "Off"}</div>
+      <div class="hs">${c.enabled ? esc(c.suites.map(x => KIND_LBL[x] || x).join(", ")) + (sched.next_run ? " · next " + new Date(sched.next_run * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) : "") : "Check in the background and get notified when something breaks."}</div>
+      ${last ? `<div class="when">Last: ${ago(last.ts)} · ${last.worse.length ? last.worse.length + " new problem(s)" : "no new problems"}</div>` : ""}</div>`);
+  }
+  const updAvail = $("#upd-btn").classList.contains("has");
+  cards.push(`<div class="hcard ${updAvail ? "info" : ""}" data-go="settings"><div class="ht"><span>NetDoctor</span><span>${upd ? esc(upd.mode) : ""}</span></div>
+    <div class="hv">${updAvail ? "Update available" : "Version " + esc(INFO.version || "")}</div>
+    <div class="hs">${INFO.admin ? "Running as admin" : "Not running as admin, so some checks are limited"} · nmap ${INFO.nmap ? esc(INFO.nmap) : "not installed"}</div></div>`);
+  $("#home-cards").innerHTML = cards.join("");
+  $$("#home-cards .hcard").forEach(c => c.onclick = () => gotoTab(c.dataset.go));
+}
+$("#home-run").onclick = async () => {
+  const b = $("#home-run"); b.disabled = true;
+  for (const [S, lbl] of [[NET, "network"], [HEALTH, "device health"], [SEC, "security"]]) {
+    if (S.running) continue;
+    b.textContent = `Checking ${lbl}…`;
+    await S.runAll();
+    renderHome();
+  }
+  b.disabled = false; b.textContent = "Run full check-up";
+};
+$$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "home") renderHome(); }));
+
 // ---------------------------------------------------------------- support bundle
 function suiteSection(S, title, anchor) {
   const done = S.checks.some(c => S.results[c.id]);
@@ -1278,7 +1413,7 @@ function suiteSection(S, title, anchor) {
   let h = `<h2 id="${anchor}">${title}</h2><div class="verdict ${cls}"><b>${esc(vt)}</b>${esc(vx)}</div>`;
   if (facts.length) h += `<div class="facts">${facts.map(([k, v]) => `<div><span>${esc(k)}</span>${esc(v)}</div>`).join("")}</div>`;
   for (const g of S.groups) {
-    if (S.groups.length > 1) h += `<h3>${g === "health" ? "Health" : g === "security" ? "Security" : g}</h3>`;
+    if (S.groups.length > 1) h += `<h3>${({ security: "This computer", netsec: "Network & router" })[g] || g}</h3>`;
     h += `<table><tr><th style="width:60px">Status</th><th style="width:220px">Check</th><th>Result</th></tr>`;
     for (const c of S.checks.filter(c => c.group === g)) {
       const r = S.results[c.id];
@@ -1316,7 +1451,7 @@ function monitorSection() {
 async function supportBundle() {
   const b = $("#bundle"); b.disabled = true;
   try {
-    const need = [NET, DEV].filter(S => !S.checks.some(c => S.results[c.id]));
+    const need = [NET, HEALTH, SEC].filter(S => !S.checks.some(c => S.results[c.id]));
     for (const S of need) {
       if (S.running) continue;
       b.textContent = `Running ${S.title.toLowerCase()} checks…`;
@@ -1326,11 +1461,12 @@ async function supportBundle() {
     const when = new Date();
     const parts = [
       suiteSection(NET, "Network diagnostics", "network"),
-      suiteSection(DEV, "Device health & security", "device"),
+      suiteSection(HEALTH, "Device health", "health"),
+      suiteSection(SEC, "Security", "security"),
       monitorSection(),
       currentScan ? `<h2 id="nmap">Nmap scan</h2><div class="meta">${esc(currentScan.when.toLocaleString())}</div>${nmapBody(currentScan)}` : "",
     ];
-    const toc = [["network", "Network"], ["device", "Device"], MON.samples.length && ["monitor", "Monitor"], currentScan && ["nmap", "Nmap"]].filter(Boolean)
+    const toc = [["network", "Network"], ["health", "Device health"], ["security", "Security"], MON.samples.length && ["monitor", "Monitor"], currentScan && ["nmap", "Nmap"]].filter(Boolean)
       .map(([a, t]) => `<a href="#${a}">${t}</a>`).join("");
     const html = `<!doctype html><html><head><meta charset="utf-8"><title>NetDoctor report: ${esc(INFO.hostname)} ${esc(when.toLocaleString())}</title><style>${REPORT_CSS}</style></head><body>
       <h1>NetDoctor support report</h1>
@@ -1350,10 +1486,13 @@ $("#bundle").onclick = supportBundle;
   try {
     await loadInfo();
     [ALLCHECKS, FIXES] = await Promise.all([api("/api/checks"), api("/api/fixes").then(l => Object.fromEntries(l.map(f => [f.id, f])))]);
-    NET.init(); DEV.init(); renderQuickFixes();
+    NET.init(); HEALTH.init(); SEC.init(); renderQuickFixes();
     await monPoll(); if (MON.running && !MON.timer) MON.timer = setInterval(monPoll, 2000);
     scPoll();
     setTimeout(() => api("/api/update/check", {}).then(r => updRender(r)).catch(() => {}), 3000);
+    loadSettings().catch(() => {});
+    const t = location.hash.slice(1);
+    if (t && $(`#tab-${TAB_ALIASES[t] || t}`)) gotoTab(TAB_ALIASES[t] || t); else renderHome();
   }
   catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="note err" style="margin:16px">Can't talk to the NetDoctor backend: ${esc(e.message)}. Is it still running? Reload the page after restarting it.</div>`); return; }
   setPreset("quick");
