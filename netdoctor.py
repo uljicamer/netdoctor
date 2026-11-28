@@ -3129,6 +3129,455 @@ def speed_events(job):
     yield {"type": "end", "code": 0, "stopped": job in STOPPED}
 
 
+# --------------------------------------------------------------------------- Wi-Fi analyzer
+
+def _band(ch=None, freq=None, band=None):
+    if band:
+        m = re.search(r"([\d.]+)\s*GHz", band)
+        if m:
+            b = float(m.group(1))
+            return "6 GHz" if b >= 5.9 else "5 GHz" if b >= 4.9 else "2.4 GHz"
+    if freq:
+        f = float(freq)
+        return "6 GHz" if f >= 5925 else "5 GHz" if f >= 4900 else "2.4 GHz"
+    if ch:
+        return "2.4 GHz" if ch <= 14 else "5 GHz"
+    return "?"
+
+
+def _wifi_win():
+    nets, err = [], None
+    rc, out = run(["netsh", "wlan", "show", "networks", "mode=bssid"], 20)
+    if not re.search(r"BSSID", out):
+        err = out.strip()[:300] or "netsh returned nothing"
+        if re.search(r"location|lokacij|lokalizacij", out, re.I):
+            err = ("Windows only allows Wi-Fi scanning with Location turned on: Settings > Privacy & security > Location > "
+                   "turn on Location services and 'Let desktop apps access your location', then scan again.")
+        return nets, err
+    ssid = auth = cur = None
+    for line in out.splitlines():
+        m = re.match(r"^SSID \d+\s*:\s*(.*)$", line)
+        if m:
+            ssid, auth, cur = m.group(1).strip(), None, None
+            continue
+        m = re.match(r"^\s+BSSID \d+\s*:\s*([0-9a-fA-F:]{17})", line)
+        if m:
+            cur = {"ssid": ssid or "", "bssid": m.group(1).lower(), "security": auth}
+            nets.append(cur)
+            continue
+        m = re.match(r"^\s+[^:]+?\s*:\s*(.+)$", line)
+        if not m:
+            continue
+        v = m.group(1).strip()
+        if cur is None:
+            if auth is None and re.search(r"WPA|WEP|Open|Otvoren|OWE|SAE", v, re.I):
+                auth = v
+            continue
+        if "signal" not in cur and re.fullmatch(r"\d{1,3}\s*%", v):
+            cur["signal"] = int(v.rstrip("% "))
+        elif "band_raw" not in cur and re.fullmatch(r"[\d.,]+\s*GHz", v):
+            cur["band_raw"] = v.replace(",", ".")
+        elif "radio" not in cur and v.startswith("802.11"):
+            cur["radio"] = v
+        elif "channel" not in cur and "signal" in cur and re.fullmatch(r"\d{1,3}", v):
+            cur["channel"] = int(v)
+    rc, inf = run(["netsh", "wlan", "show", "interfaces"])
+    b = re.search(r"BSSID\s*:\s*([0-9a-fA-F:]{17})", inf)
+    conn = b.group(1).lower() if b else None
+    for n_ in nets:
+        n_["connected"] = n_["bssid"] == conn
+    return nets, err
+
+
+def _wifi_linux():
+    if not shutil.which("nmcli"):
+        return [], "Wi-Fi scanning needs NetworkManager (nmcli)."
+    rc, out = run(["nmcli", "-t", "-f", "IN-USE,SSID,BSSID,CHAN,FREQ,SIGNAL,SECURITY", "dev", "wifi", "list", "--rescan", "auto"], 30)
+    nets = []
+    for line in out.splitlines():
+        p = [x.replace("\\:", ":") for x in re.split(r"(?<!\\):", line)]
+        if len(p) >= 7 and re.fullmatch(r"[0-9A-Fa-f:]{17}", p[2]):
+            fq = re.match(r"(\d+)", p[4])
+            nets.append({"connected": p[0].strip() == "*", "ssid": p[1], "bssid": p[2].lower(), "channel": int(p[3]) if p[3].isdigit() else None,
+                         "freq": int(fq.group(1)) if fq else None, "signal": int(p[5]) if p[5].isdigit() else None, "security": p[6] or "Open"})
+    return nets, (None if nets else (out.strip()[:300] or "No Wi-Fi networks found (no wireless adapter?)."))
+
+
+def _wifi_mac():
+    rc, out = run(["system_profiler", "SPAirPortDataType"], 40)
+    nets, sect, cur = [], None, None
+    for line in out.splitlines():
+        s = line.strip()
+        if not s:
+            continue
+        indent = len(line) - len(line.lstrip())
+        if s.startswith("Current Network Information:"):
+            sect, cur = "cur", None
+            continue
+        if s.startswith("Other Local Wi-Fi Networks:"):
+            sect, cur = "other", None
+            continue
+        if indent <= 10:
+            sect, cur = None, None
+            continue
+        if sect and indent == 12 and s.endswith(":"):
+            cur = {"ssid": s[:-1], "connected": sect == "cur"}
+            nets.append(cur)
+            continue
+        if cur is not None and sect and ":" in s:
+            k, v = [x.strip() for x in s.split(":", 1)]
+            if k == "Channel":
+                m = re.match(r"(\d+)(?:\s*\(([\d.]+)GHz)?", v)
+                if m:
+                    cur["channel"] = int(m.group(1))
+                    if m.group(2):
+                        cur["band_raw"] = m.group(2) + " GHz"
+            elif k == "Security":
+                cur["security"] = v
+            elif k == "PHY Mode":
+                cur["radio"] = v
+            elif k.startswith("Signal"):
+                m = re.match(r"(-?\d+)", v)
+                if m:
+                    cur["signal"] = max(0, min(100, 2 * (int(m.group(1)) + 100)))
+    for n_ in nets:
+        n_.setdefault("bssid", "")
+    err = None if nets else "No Wi-Fi networks reported by macOS."
+    if any(n_["ssid"] in ("<redacted>", "") for n_ in nets):
+        err = "macOS hides network names unless Location access is granted to the terminal/app running NetDoctor."
+    return nets, err
+
+
+BLOCKS5 = [(36, 48), (52, 64), (100, 112), (116, 128), (132, 144), (149, 161), (165, 177)]
+
+
+def wifi_scan():
+    nets, err = (_wifi_win if IS_WIN else _wifi_linux if IS_LINUX else _wifi_mac)()
+    for n_ in nets:
+        n_["band"] = _band(n_.get("channel"), n_.get("freq"), n_.get("band_raw"))
+        n_["signal"] = n_.get("signal") or 0
+        n_["dbm"] = round(n_["signal"] / 2 - 100)
+        sec = (n_.get("security") or "").upper()
+        n_["weak"] = (not sec or sec in ("NONE", "--") or "OPEN" in sec or "OTVOREN" in sec or "WEP" in sec or "TKIP" in sec) and "OWE" not in sec
+    nets.sort(key=lambda x: -x["signal"])
+    conn = next((n_ for n_ in nets if n_.get("connected")), None)
+    own_ssid = conn["ssid"] if conn else None
+    others = [n_ for n_ in nets if n_["ssid"] != own_ssid or not own_ssid]
+
+    def load24(c):
+        return sum(o["signal"] / 100.0 * max(0.0, 1 - abs(c - o["channel"]) / 5.0) for o in others if o["band"] == "2.4 GHz" and o.get("channel"))
+
+    def block(c):
+        return next((b for b in BLOCKS5 if b[0] <= c <= b[1]), None)
+
+    def load5(c):
+        return sum(o["signal"] / 100.0 * (1.0 if o.get("channel") == c else 0.5 if o.get("channel") and block(o["channel"]) == block(c) else 0)
+                   for o in others if o["band"] == "5 GHz")
+
+    c24 = {c: round(load24(c), 2) for c in (1, 6, 11)}
+    c5 = {c: round(load5(c), 2) for c in (36, 40, 44, 48, 149, 153, 157, 161)}
+    # prefer UNII-1 (36-48): 149-161 aren't permitted for Wi-Fi in every country (e.g. parts of Europe)
+    rec = {"2.4 GHz": min(c24, key=c24.get), "5 GHz": min(c5, key=lambda c: c5[c] + (0.6 if c >= 149 else 0))}
+    cur = None
+    if conn and conn.get("channel"):
+        ch = conn["channel"]
+        load = load24(ch) if conn["band"] == "2.4 GHz" else load5(ch) if conn["band"] == "5 GHz" else None
+        best = c24[rec["2.4 GHz"]] if conn["band"] == "2.4 GHz" else c5[rec["5 GHz"]] if conn["band"] == "5 GHz" else None
+        cur = {"ssid": own_ssid, "channel": ch, "band": conn["band"], "load": round(load, 2) if load is not None else None,
+               "best": rec.get(conn["band"]), "best_load": best, "signal": conn["signal"]}
+    usage = {}
+    for n_ in nets:
+        if n_.get("channel"):
+            u = usage.setdefault(n_["band"], {}).setdefault(str(n_["channel"]), {"n": 0, "max": 0, "own": False})
+            u["n"] += 1
+            u["max"] = max(u["max"], n_["signal"])
+            u["own"] = u["own"] or (own_ssid is not None and n_["ssid"] == own_ssid)
+    return {"networks": nets, "error": err, "connected": cur, "recommend": rec, "load24": c24, "load5": c5, "usage": usage}
+
+
+# --------------------------------------------------------------------------- LAN device inventory
+
+def norm_mac(m):
+    parts = re.split(r"[:-]", m.strip())
+    return ":".join(p.zfill(2) for p in parts).lower() if len(parts) == 6 else None
+
+
+def _mac_ok(m):
+    return m and m not in ("ff:ff:ff:ff:ff:ff", "00:00:00:00:00:00") and not m.startswith(("01:00:5e", "33:33"))
+
+
+def arp_table():
+    out = {}
+    if IS_LINUX:
+        for line in rd("/proc/net/arp").splitlines()[1:]:
+            p = line.split()
+            if len(p) >= 4 and p[2] != "0x0":
+                out[p[0]] = norm_mac(p[3])
+    elif IS_WIN:
+        for m in re.finditer(r"(\d+\.\d+\.\d+\.\d+)\s+((?:[0-9a-f]{2}-){5}[0-9a-f]{2})", run(["arp", "-a"])[1], re.I):
+            out[m.group(1)] = norm_mac(m.group(2))
+    else:
+        for m in re.finditer(r"\((\d+\.\d+\.\d+\.\d+)\) at ((?:[0-9a-f]{1,2}:){5}[0-9a-f]{1,2})", run(["arp", "-an"])[1], re.I):
+            out[m.group(1)] = norm_mac(m.group(2))
+    return {ip: mac for ip, mac in out.items() if _mac_ok(mac)}
+
+
+def local_cidr():
+    ip = primary_ip()
+    if not ip:
+        return None, None
+    prefix = None
+    try:
+        if IS_WIN:
+            j, _ = ps("(Get-NetIPAddress -IPAddress %s -ErrorAction SilentlyContinue | Select-Object -First 1).PrefixLength | ConvertTo-Json" % psq(ip))
+            prefix = int(j) if isinstance(j, (int, float)) else None
+        elif IS_LINUX:
+            m = re.search(r"inet %s/(\d+)" % re.escape(ip), run(["ip", "-o", "-4", "addr", "show"])[1])
+            prefix = int(m.group(1)) if m else None
+        else:
+            m = re.search(r"inet %s netmask 0x([0-9a-f]{8})" % re.escape(ip), run(["ifconfig"])[1])
+            prefix = bin(int(m.group(1), 16)).count("1") if m else None
+    except (ValueError, TypeError):
+        prefix = None
+    prefix = max(prefix or 24, 22)  # never sweep more than 1024 addresses
+    return str(ipaddress.ip_network("%s/%d" % (ip, prefix), strict=False)), ip
+
+
+def own_mac():
+    try:
+        if IS_LINUX:
+            ctx_base()
+            return norm_mac(rd("/sys/class/net/%s/address" % CTX.get("iface"))) if CTX.get("iface") else None
+        if IS_WIN:
+            j, _ = ps("(Get-NetAdapter -Name %s).MacAddress | ConvertTo-Json" % psq(_win_alias() or ""))
+            return norm_mac(j) if isinstance(j, str) else None
+        ctx_base()
+        m = re.search(r"ether ([0-9a-f:]{17})", run(["ifconfig", CTX.get("iface") or "en0"])[1])
+        return m.group(1) if m else None
+    except Exception:
+        return None
+
+
+_OUI = None
+
+
+def oui_db():
+    global _OUI
+    if _OUI is not None:
+        return _OUI
+    _OUI = {}
+    cands = [os.path.join(APP_DIR, "nmap", "nmap-mac-prefixes"), "/usr/share/nmap/nmap-mac-prefixes", "/usr/local/share/nmap/nmap-mac-prefixes",
+             "/opt/homebrew/share/nmap/nmap-mac-prefixes", r"C:\Program Files (x86)\Nmap\nmap-mac-prefixes", r"C:\Program Files\Nmap\nmap-mac-prefixes"]
+    nm = nmap_path()
+    if nm:
+        cands.insert(0, os.path.join(os.path.dirname(os.path.realpath(nm)), "nmap-mac-prefixes"))
+        cands.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.realpath(nm))), "share", "nmap", "nmap-mac-prefixes"))
+    for c in cands:
+        try:
+            with open(c, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    p = line.strip().split(None, 1)
+                    if len(p) == 2 and not p[0].startswith("#"):
+                        _OUI[p[0].upper()] = p[1]
+            if _OUI:
+                break
+        except OSError:
+            continue
+    return _OUI
+
+
+def mac_vendor(mac):
+    if not mac:
+        return None
+    if int(mac[:2], 16) & 2:
+        return "Private (randomized) MAC"
+    h = mac.replace(":", "").upper()
+    db = oui_db()
+    for n in (9, 7, 6):
+        if h[:n] in db:
+            return db[h[:n]]
+    return None
+
+
+def _read_name(d, o):
+    labels, end, hops = [], None, 0
+    while o < len(d):
+        l = d[o]
+        if l == 0:
+            o += 1
+            break
+        if l & 0xC0 == 0xC0:
+            if end is None:
+                end = o + 2
+            o = ((l & 0x3F) << 8) | d[o + 1]
+            hops += 1
+            if hops > 15:
+                break
+            continue
+        labels.append(d[o + 1:o + 1 + l].decode("utf-8", "replace"))
+        o += 1 + l
+    return ".".join(labels), (end if end is not None else o)
+
+
+def netbios_name(ip, timeout=0.8):
+    q = struct.pack(">HHHHHH", secrets.randbelow(65536), 0, 1, 0, 0, 0) + b"\x20CK" + b"A" * 30 + b"\x00" + struct.pack(">HH", 0x21, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (ip, 137))
+        d, _ = s.recvfrom(2048)
+        n = d[56]
+        for i in range(n):
+            e = d[57 + 18 * i:57 + 18 * (i + 1)]
+            if len(e) == 18 and e[15] == 0 and not struct.unpack(">H", e[16:18])[0] & 0x8000:
+                return e[:15].decode("ascii", "replace").strip()
+    except (OSError, IndexError, struct.error):
+        pass
+    finally:
+        s.close()
+    return None
+
+
+def mdns_name(ip, timeout=0.8):
+    qn = ".".join(reversed(ip.split("."))) + ".in-addr.arpa"
+    q = struct.pack(">HHHHHH", 0, 0, 1, 0, 0, 0) + b"".join(bytes([len(p)]) + p.encode() for p in qn.split(".")) + b"\x00" + struct.pack(">HH", 12, 1)
+    s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    s.settimeout(timeout)
+    try:
+        s.sendto(q, (ip, 5353))
+        d, _ = s.recvfrom(4096)
+        qd, an = struct.unpack(">HH", d[4:8])
+        o = 12
+        for _ in range(qd):
+            o = _skip_name(d, o) + 4
+        for _ in range(an):
+            o = _skip_name(d, o)
+            t, _c, _ttl, ln = struct.unpack(">HHIH", d[o:o + 10])
+            o += 10
+            if t == 12:
+                name, _ = _read_name(d, o)
+                return re.sub(r"\.local\.?$", "", name)
+            o += ln
+    except (OSError, IndexError, struct.error):
+        pass
+    finally:
+        s.close()
+    return None
+
+
+def _alive(ip):
+    p = ping(ip, 1, 1)
+    if p.get("missing"):
+        return any(tcp_connect(ip, port, 0.4)[0] in ("open", "closed") for port in (80, 443, 445, 22, 62078))
+    return p["received"] > 0
+
+
+def lan_events(job):
+    net, myip = local_cidr()
+    if not net:
+        raise ValueError("No network connection: can't determine the local subnet.")
+    ctx_base()
+    gw = CTX.get("gateway")
+    hosts = [str(h) for h in ipaddress.ip_network(net).hosts() if str(h) != myip]
+    yield {"type": "start", "job": job, "cmd": "LAN scan of %s" % net}
+    yield {"type": "progress", "done": 0, "total": len(hosts), "stage": "Finding devices"}
+    alive = set()
+    from concurrent.futures import as_completed
+    with ThreadPoolExecutor(max_workers=64) as ex:
+        futs = {ex.submit(_alive, h): h for h in hosts}
+        for i, f in enumerate(as_completed(futs), 1):
+            if job in STOPPED:
+                for x in futs:
+                    x.cancel()
+                break
+            try:
+                if f.result():
+                    alive.add(futs[f])
+            except Exception:
+                pass
+            if i % 16 == 0 or i == len(hosts):
+                yield {"type": "progress", "done": i, "total": len(hosts), "found": len(alive), "stage": "Finding devices"}
+    if job in STOPPED:
+        yield {"type": "end", "code": 0, "stopped": True}
+        return
+    arp = arp_table()
+    netobj = ipaddress.ip_network(net)
+    ips = sorted({ip for ip in alive} | {ip for ip in arp if ipaddress.ip_address(ip) in netobj}, key=lambda x: ipaddress.ip_address(x))
+    yield {"type": "progress", "done": 0, "total": len(ips), "stage": "Identifying devices"}
+
+    def ident(ip):
+        names = []
+        n1, n2, n3 = par(lambda: rdns(ip, 1.5), lambda: netbios_name(ip), lambda: mdns_name(ip))
+        for n in (n2, n3, n1):
+            if n and n not in names and n != ip:
+                names.append(n)
+        return ip, names
+
+    found = {}
+    with ThreadPoolExecutor(max_workers=32) as ex:
+        for i, (ip, names) in enumerate(ex.map(ident, ips), 1):
+            found[ip] = names
+            if i % 8 == 0 or i == len(ips):
+                yield {"type": "progress", "done": i, "total": len(ips), "stage": "Identifying devices"}
+    me = own_mac()
+    devices = [{"ip": ip, "mac": arp.get(ip), "names": found.get(ip, [])} for ip in ips]
+    devices.append({"ip": myip, "mac": me, "names": [socket.gethostname()], "self": True})
+    for d in devices:
+        d["vendor"] = mac_vendor(d["mac"])
+        d["router"] = d["ip"] == gw
+    inv = jload("lan-inventory.json", {}) or {}
+    netid = arp.get(gw) or net
+    N = inv.setdefault(netid, {"subnet": net, "devices": {}, "scans": 0})
+    first = N["scans"] == 0
+    now = time.time()
+    for d in devices:
+        key = d["mac"] or "ip-" + d["ip"]
+        rec = N["devices"].get(key)
+        if rec is None:
+            rec = N["devices"][key] = {"first_seen": now, "label": ""}
+        rec.update({"ip": d["ip"], "mac": d["mac"], "vendor": d["vendor"], "last_seen": now, "self": bool(d.get("self")), "router": d["router"]})
+        if d["names"]:
+            rec["names"] = d["names"]
+    N.update(scans=N["scans"] + 1, last_scan=now, subnet=net)
+    jsave("lan-inventory.json", inv)
+    yield {"type": "result", **lan_view(netid, inv, first)}
+    yield {"type": "end", "code": 0}
+
+
+def lan_view(netid=None, inv=None, first=False):
+    inv = inv if inv is not None else (jload("lan-inventory.json", {}) or {})
+    if netid is None:
+        ctx_base()
+        gw = CTX.get("gateway")
+        netid = arp_table().get(gw) if gw else None
+        if netid not in inv:
+            net, _ = local_cidr()
+            netid = net if net in inv else next(iter(sorted(inv, key=lambda k: -inv[k].get("last_scan", 0))), None)
+    N = inv.get(netid)
+    if not N:
+        return {"netid": None, "devices": []}
+    ls = N.get("last_scan", 0)
+    devs = []
+    for key, r in N["devices"].items():
+        devs.append(dict(r, key=key, online=r.get("last_seen") == ls, new=(not first and N["scans"] > 1 and r.get("first_seen") == ls)))
+    devs.sort(key=lambda r: (not r["online"], ipaddress.ip_address(r["ip"]) if r.get("ip") else ipaddress.ip_address("0.0.0.0")))
+    return {"netid": netid, "subnet": N.get("subnet"), "last_scan": ls, "scans": N["scans"], "first_scan": first or N["scans"] == 1,
+            "devices": devs, "has_vendors": bool(oui_db())}
+
+
+def lan_update(netid, key, label=None, forget=False):
+    inv = jload("lan-inventory.json", {}) or {}
+    N = inv.get(netid)
+    if not N or key not in N["devices"]:
+        raise ValueError("Unknown device.")
+    if forget:
+        del N["devices"][key]
+    else:
+        N["devices"][key]["label"] = (label or "").strip()[:60]
+    jsave("lan-inventory.json", inv)
+    return lan_view(netid, inv)
+
+
 # --------------------------------------------------------------------------- tools
 
 HOST_RE = re.compile(r"^[A-Za-z0-9.\-:_%\[\]]{1,253}$")
@@ -3581,6 +4030,8 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError:
                 since = 0
             return self._json(MONITOR.data(since))
+        if path == "/api/lan/inventory":
+            return self._json(lan_view())
         if path == "/api/speed/history":
             return self._json(jload("speedtests.json", []) or [])
         if path == "/api/fixes":
@@ -3637,6 +4088,13 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/monitor/stop":
                 MONITOR.stop()
                 return self._json({"ok": True})
+            if path == "/api/wifi/scan":
+                return self._json(wifi_scan())
+            if path == "/api/lan/scan":
+                job = uuid.uuid4().hex[:12]
+                return self._stream(lan_events(job))
+            if path == "/api/lan/update":
+                return self._json(lan_update(str(body.get("netid")), str(body.get("key")), body.get("label"), bool(body.get("forget"))))
             if path == "/api/speed":
                 job = uuid.uuid4().hex[:12]
                 return self._stream(speed_events(job))

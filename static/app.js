@@ -414,6 +414,92 @@ $("#sp-run").onclick = async () => {
 $("#sp-stop").onclick = () => SP.job && api("/api/stop", { job: SP.job });
 $$(".tab-btn").forEach(b => b.addEventListener("click", () => { if (b.dataset.tab === "speed") { spHistory(); setTimeout(spDraw, 0); } }));
 
+// ---------------------------------------------------------------- wi-fi & lan
+function wfChart(band, usage, rec, own) {
+  const chans = band === "2.4 GHz" ? [1,2,3,4,5,6,7,8,9,10,11,12,13] : [...new Set([36,40,44,48,149,153,157,161, ...Object.keys(usage || {}).map(Number)])].sort((a, b) => a - b);
+  const u = usage || {}; const mx = Math.max(1, ...chans.map(c => u[c]?.n || 0));
+  return `<div class="panel wf-chart"><h4><span>${band}</span><span>${rec ? "best: channel " + rec : ""}</span></h4>
+    <div class="wf-bars">${chans.map(c => { const x = u[c] || { n: 0, max: 0 }; return `<div class="wf-bar ${x.own ? "own" : ""} ${c === rec ? "rec" : ""}" title="channel ${c}: ${x.n} network(s), strongest ${x.max}%">
+      <span class="n">${x.n || ""}</span><div class="b" style="height:${x.n ? Math.max(6, x.n / mx * 85) : 0}%"></div></div>`; }).join("")}</div>
+    <div class="wf-lbls">${chans.map(c => `<span>${c}</span>`).join("")}</div></div>`;
+}
+$("#wf-scan").onclick = async () => {
+  const b = $("#wf-scan"); b.disabled = true; b.textContent = "Scanning…";
+  let r;
+  try { r = await api("/api/wifi/scan", {}); } catch (e) { $("#wf-msg").innerHTML = `<div class="note err">${esc(e.message)}</div>`; b.disabled = false; b.textContent = "Scan Wi-Fi"; return; }
+  b.disabled = false; b.textContent = "Scan again";
+  const msgs = [];
+  if (r.error) msgs.push(["err", r.error]);
+  const c = r.connected;
+  if (c && c.load != null && c.best != null) {
+    if (c.band === "2.4 GHz" && c.best !== c.channel && c.load - c.best_load > 0.3)
+      msgs.push(["", `Your network "${c.ssid}" is on 2.4 GHz channel ${c.channel}, shared with neighbours (interference ${c.load}). Channel ${c.best} is quieter (${c.best_load}). Change it in the router's Wi-Fi settings, and use 5 GHz where you can.`]);
+    else if (c.band === "5 GHz" && c.best !== c.channel && c.load - c.best_load > 0.4)
+      msgs.push(["", `Your network "${c.ssid}" is on 5 GHz channel ${c.channel} (interference ${c.load}). Channel ${c.best} is less crowded. Note: channels 149–161 aren't allowed everywhere, and 52–144 are DFS (radar-checked) channels.`]);
+    else msgs.push(["ok", `Your network "${c.ssid}" is on ${c.band} channel ${c.channel}, which is a good choice. Signal ${c.signal}%.`]);
+    if (c.signal < 40) msgs.push(["", `Weak signal (${c.signal}%) to your router: move closer, raise the router, or add a mesh node/access point.`]);
+  }
+  const weak = r.networks.filter(x => x.weak && x.ssid);
+  if (weak.some(x => x.connected)) msgs.push(["err", "You're connected to an open/weakly encrypted network. Anyone nearby can see your traffic."]);
+  $("#wf-msg").innerHTML = msgs.map(([cl, t]) => `<div class="note ${cl}">${esc(t)}</div>`).join("");
+  $("#wf-sum").innerHTML = `<span class="chip">${r.networks.length} networks</span>`;
+  $("#wf-charts").innerHTML = wfChart("2.4 GHz", r.usage["2.4 GHz"], r.recommend["2.4 GHz"]) + wfChart("5 GHz", r.usage["5 GHz"], r.recommend["5 GHz"]);
+  $("#wf-table").innerHTML = !r.networks.length ? `<div class="empty" style="border:0">No networks found.</div>` :
+    `<table><tr><th>Network</th><th>Signal</th><th>Channel</th><th>Band</th><th>Security</th><th>Radio</th><th>BSSID</th></tr>${r.networks.map(x =>
+      `<tr class="${x.connected ? "own" : ""}"><td><b>${esc(x.ssid || "(hidden)")}</b>${x.connected ? '<span class="badge you">CONNECTED</span>' : ""}</td>
+       <td class="mono"><span class="sigbar"><i style="width:${x.signal}%;background:${x.signal >= 60 ? "var(--pass)" : x.signal >= 35 ? "var(--warn)" : "var(--fail)"}"></i></span>${x.signal}% <span class="muted">${x.dbm} dBm</span></td>
+       <td class="mono">${x.channel ?? "?"}</td><td>${esc(x.band)}</td><td class="${x.weak ? "k-dns" : ""}">${esc(x.security || "Open")}${x.weak ? " ⚠" : ""}</td>
+       <td class="muted">${esc(x.radio || "")}</td><td class="mono muted">${esc(x.bssid)}</td></tr>`).join("")}</table>`;
+};
+
+const LAN = { job: null, view: null };
+function lanRender(v) {
+  LAN.view = v;
+  if (!v.netid) return;
+  const on = v.devices.filter(d => d.online).length, nw = v.devices.filter(d => d.new).length, off = v.devices.length - on;
+  $("#lan-sum").innerHTML = `<span class="chip good">${on} online</span>${nw ? `<span class="chip bad">${nw} new</span>` : ""}${off ? `<span class="chip">${off} offline</span>` : ""}<span class="chip">${esc(v.subnet)}</span>`;
+  const msgs = [];
+  if (v.first_scan) msgs.push(["ok", "First scan of this network: these devices are now your baseline. Future scans will flag anything new. Label the devices you recognise."]);
+  if (nw) msgs.push(["err", `${nw} new device(s) appeared since the last scan. If you don't recognise one, check the router's client list, then change the Wi-Fi password if needed.`]);
+  if (!v.has_vendors) msgs.push(["", "Install nmap to see device manufacturers (NetDoctor uses nmap's MAC-vendor list)."]);
+  $("#lan-msg").innerHTML = msgs.map(([c, t]) => `<div class="note ${c}">${esc(t)}</div>`).join("") + (v.last_scan ? `<div class="muted small">Last scan ${new Date(v.last_scan * 1000).toLocaleString()} · ${v.scans} scan(s) of this network</div>` : "");
+  $("#lan-table").innerHTML = `<table><tr><th></th><th>IP</th><th>Name</th><th>Label</th><th>MAC</th><th>Manufacturer</th><th>First seen</th><th></th></tr>${v.devices.map(d =>
+    `<tr class="${d.online ? "" : "offline"}" data-key="${esc(d.key)}"><td><span class="dot ${d.online ? "" : "off"}" title="${d.online ? "online" : "not seen in last scan"}"></span></td>
+     <td class="mono">${esc(d.ip || "")}${d.self ? '<span class="badge you">THIS PC</span>' : ""}${d.router ? '<span class="badge rt">ROUTER</span>' : ""}${d.new ? '<span class="badge new">NEW</span>' : ""}</td>
+     <td>${esc((d.names || []).join(", ") || "—")}</td>
+     <td class="lbl-cell">${d.label ? `<b>${esc(d.label)}</b>` : '<span class="muted">—</span>'} <button class="linkbtn lbl-btn" title="Set a label">✎</button></td>
+     <td class="mono muted">${esc(d.mac || "—")}</td><td>${esc(d.vendor || "")}</td>
+     <td class="muted small">${d.first_seen ? new Date(d.first_seen * 1000).toLocaleDateString() : ""}</td>
+     <td><button class="linkbtn nm-btn" title="Port-scan this device in the Nmap tab">nmap</button>${d.self || d.router ? "" : '<button class="linkbtn forget-btn" title="Remove from inventory">forget</button>'}</td></tr>`).join("")}</table>`;
+  $$("#lan-table tr[data-key]").forEach(tr => {
+    const key = tr.dataset.key, d = v.devices.find(x => x.key === key);
+    $(".lbl-btn", tr).onclick = () => {
+      const cell = $(".lbl-cell", tr); cell.innerHTML = `<input class="lbl-edit" maxlength="60" value="${esc(d.label || "")}" placeholder="e.g. Amer's phone">`;
+      const inp = $("input", cell); inp.focus();
+      const save = async () => { try { lanRender(await api("/api/lan/update", { netid: v.netid, key, label: inp.value })); } catch (e) { toast(e.message); } };
+      inp.onkeydown = e => { if (e.key === "Enter") save(); if (e.key === "Escape") lanRender(LAN.view); };
+      inp.onblur = save;
+    };
+    $(".nm-btn", tr).onclick = () => { $("#nm-target").value = d.ip; $(".tab-btn[data-tab=nmap]").click(); nmFormChanged(false); };
+    const fb = $(".forget-btn", tr); if (fb) fb.onclick = async () => { try { lanRender(await api("/api/lan/update", { netid: v.netid, key, forget: true })); } catch (e) { toast(e.message); } };
+  });
+}
+$("#lan-scan").onclick = async () => {
+  const prog = $("#lan-progress"); prog.classList.remove("hidden"); $("#lan-bar").style.width = "0";
+  $("#lan-scan").disabled = true; $("#lan-stop").disabled = false;
+  try {
+    await stream("/api/lan/scan", {}, ev => {
+      if (ev.type === "start") LAN.job = ev.job;
+      else if (ev.type === "progress") { $("#lan-bar").style.width = (ev.total ? 100 * ev.done / ev.total : 0) + "%"; $("#lan-pct").textContent = `${ev.stage}… ${ev.done}/${ev.total}${ev.found != null ? " · " + ev.found + " responding" : ""}`; }
+      else if (ev.type === "result") lanRender(ev);
+      else if (ev.type === "error") $("#lan-msg").innerHTML = `<div class="note err">${esc(ev.error)}</div>`;
+    });
+  } catch (e) { $("#lan-msg").innerHTML = `<div class="note err">${esc(e.message)}</div>`; }
+  LAN.job = null; prog.classList.add("hidden"); $("#lan-scan").disabled = false; $("#lan-stop").disabled = true; $("#lan-scan").textContent = "Scan again";
+};
+$("#lan-stop").onclick = () => LAN.job && api("/api/stop", { job: LAN.job });
+$$(".tab-btn").forEach(b => b.addEventListener("click", async () => { if (b.dataset.tab === "lan" && !LAN.view) { try { lanRender(await api("/api/lan/inventory")); } catch {} } }));
+
 // ---------------------------------------------------------------- monitor
 const MON = { samples: [], total: 0, started: null, incidents: [], running: false, cfg: {}, win: 900, timer: null };
 const SERIES = [

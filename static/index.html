@@ -17,6 +17,7 @@
   <nav class="tabs" role="tablist">
     <button class="tab-btn active" data-tab="diag">Network</button>
     <button class="tab-btn" data-tab="speed">Speed</button>
+    <button class="tab-btn" data-tab="lan">Wi-Fi &amp; LAN</button>
     <button class="tab-btn" data-tab="device">Device</button>
     <button class="tab-btn" data-tab="monitor">Monitor</button>
     <button class="tab-btn" data-tab="tools">Tools</button>
@@ -67,6 +68,25 @@
     <div id="sp-verdict" class="notes"></div>
     <div class="group-head"><h3>Previous results</h3></div>
     <div id="sp-history" class="panel"><div class="empty" style="border:0">No tests yet.</div></div>
+  </section>
+
+  <!-- ============================ WI-FI & LAN ============================ -->
+  <section id="tab-lan" class="tab">
+    <div class="hero">
+      <div><h1>Wi-Fi &amp; LAN</h1>
+        <p class="muted">See which Wi-Fi networks you're competing with and the least crowded channel to switch your router to, and keep an inventory of every device on your network, with alerts when an unknown one shows up.</p></div>
+    </div>
+
+    <div class="group-head"><h3>Wi-Fi analyzer</h3><span id="wf-sum"></span><span class="spacer"></span><button id="wf-scan" class="btn small primary">Scan Wi-Fi</button></div>
+    <div id="wf-msg" class="notes"></div>
+    <div class="wf-charts" id="wf-charts"></div>
+    <div id="wf-table" class="panel"><div class="empty" style="border:0">Click <b>Scan Wi-Fi</b> to list nearby networks.</div></div>
+
+    <div class="group-head"><h3>Devices on your network</h3><span id="lan-sum"></span><span class="spacer"></span>
+      <button id="lan-stop" class="btn small" disabled>Stop</button><button id="lan-scan" class="btn small primary">Scan network</button></div>
+    <div class="progress hidden" id="lan-progress"><div class="bar" id="lan-bar"></div><span id="lan-pct"></span></div>
+    <div id="lan-msg" class="notes"></div>
+    <div id="lan-table" class="panel"><div class="empty" style="border:0">Click <b>Scan network</b> to find devices. The first scan becomes your baseline, and later scans flag new devices.</div></div>
   </section>
 
   <!-- ============================ DEVICE ============================ -->

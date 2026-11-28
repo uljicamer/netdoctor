@@ -31,6 +31,10 @@ It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-
 - **VPN & leaks:** detects an active VPN (full or split tunnel, or mesh VPNs like Tailscale) and looks for DNS and IPv6 leaks.
 - **Public IP reputation:** Spamhaus, SpamCop, DroneBL, PSBL, UCEPROTECT, Feodo Tracker, and AbuseIPDB (with an API key).
 
+**Wi-Fi & LAN:**
+- **Wi-Fi analyzer:** nearby networks with signal, channel, band and security, channel-congestion charts for 2.4 and 5 GHz, and a recommended channel for your router. Open/WEP/TKIP networks are flagged.
+- **LAN inventory:** sweeps your subnet and identifies each device by MAC, manufacturer (uses nmap's vendor list when nmap is installed) and name (reverse DNS, NetBIOS, mDNS). Results are saved per network. The first scan becomes the baseline, and later scans flag **new devices**. You can label devices, forget them, or send one to the Nmap tab.
+
 **Device:** checks this computer's health and security.
 - Health: system overview with pending restarts, RAM and CPU (with the top processes), disk space, disk health via SMART (wear, temperature, errors), battery wear, devices with driver problems, crashes from the last 14 days (blue screens, WHEA hardware errors, unexpected shutdowns, disk errors, app crashes) and startup programs.
 - Security: firewall, antivirus (real-time protection, definition age, detections), disk encryption (BitLocker / LUKS / FileVault), OS update age, services exposed to the network, and hardening (RDP, UAC, SMBv1, Secure Boot, Guest account, SSH config, UID-0 accounts). It also gives a security score out of 100.
