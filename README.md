@@ -1,0 +1,62 @@
+# NetDoctor
+
+Local network troubleshooting tool with a web GUI. Pure Python standard library, so there's nothing to `pip install`.
+
+## Run
+
+Requires Python 3.8+.
+
+```
+python netdoctor.py              # Windows
+python3 netdoctor.py             # Linux / macOS
+```
+
+It opens `http://127.0.0.1:8765` in your browser. Options: `--port 9000`, `--no-browser`, `--host 0.0.0.0` (exposes it to your LAN; don't do this unless you mean it).
+
+**Admin/root:** diagnostics and Tools work as a normal user. In the Nmap tab, SYN (`-sS`), UDP (`-sU`), OS detection (`-O`) and the other raw-packet scans need elevation:
+- Windows: open the terminal with "Run as administrator"
+- Linux/macOS: `sudo python3 netdoctor.py`
+
+**nmap** is only needed for the Nmap tab: https://nmap.org/download.html (Windows installer includes Npcap), `sudo apt install nmap`, or `brew install nmap`.
+
+## Tabs
+
+**Diagnose:** 13 checks run in order from the adapter outward: adapter/IP (DHCP/APIPA), router, internet by IP, DNS (system resolver vs. direct query to 1.1.1.1, plus hijack detection), HTTP and captive portals, HTTPS/TLS and public IP, clock skew, latency/jitter/loss (router vs. internet, to tell Wi-Fi problems from ISP ones), path MTU (PPPoE/VPN), outbound ports, IPv6, proxy, and Wi-Fi signal. You get a plain-language verdict saying where it breaks, OS-specific fixes (click a command to copy it), and an exportable text report.
+
+**Device:** checks this computer's health and security.
+- Health: system overview with pending restarts, RAM and CPU (with the top processes), disk space, disk health via SMART (wear, temperature, errors), battery wear, devices with driver problems, crashes from the last 14 days (blue screens, WHEA hardware errors, unexpected shutdowns, disk errors, app crashes) and startup programs.
+- Security: firewall, antivirus (real-time protection, definition age, detections), disk encryption (BitLocker / LUKS / FileVault), OS update age, services exposed to the network, and hardening (RDP, UAC, SMBv1, Secure Boot, Guest account, SSH config, UID-0 accounts). It also gives a security score out of 100.
+- Run it as admin for SMART wear and temperature, the full event and kernel logs, and SMBv1 detection.
+
+**Tools:** ping, traceroute, DNS lookup (any record type, optional server), TCP port check, HTTP redirect chain with TLS certificate info, and the ARP/neighbour table. Output streams live.
+
+**Nmap:** form-based nmap with 11 presets (ping sweep, quick, full, intense, UDP, vuln scripts, SMB, web enumeration…), a live command preview, a progress bar, a parsed results view (hosts, ports, versions, OS guess, NSE script output, risk notes on dangerous open ports), raw output, a readable HTML report, XML download, and session history.
+
+## Security notes
+
+- Binds to 127.0.0.1 only by default. API calls need a per-launch random token and a localhost `Host` header, so other websites in your browser can't drive it (CSRF/DNS-rebinding).
+- Commands run as argument lists, never through a shell. Targets and options are validated, and nmap output-file flags are blocked.
+- Only scan networks you own or are authorized to test.
+
+## Portable / USB version
+
+### Windows: single NetDoctor.exe, no Python needed on the target PC
+1. On **your** Windows PC (with Python), double-click `build_windows.bat`. It takes about a minute.
+2. Copy the generated folder `usb\NetDoctor\` to the USB stick.
+3. On any PC, double-click `NetDoctor.exe`, or `Run as admin.bat` for SYN/UDP/OS scans.
+
+**Portable nmap (optional):** download the *command-line zipfile* (`nmap-X.XX-win32.zip`) from https://nmap.org/download.html, and extract its contents into `USB:\NetDoctor\nmap\` so that `USB:\NetDoctor\nmap\nmap.exe` exists. NetDoctor uses it automatically.
+- Raw-packet scans (SYN, UDP, OS detection, ARP sweeps) need **Npcap** installed on that PC. The installer `npcap-*.exe` comes inside the nmap zip and needs admin.
+- Without Npcap, use scan technique **-sT TCP connect** and add `--unprivileged` in Extra arguments.
+
+Notes: the exe isn't code-signed, so SmartScreen may say "Windows protected your PC" (click *More info > Run anyway*). Some antivirus products also flag PyInstaller executables as false positives. Build it yourself with the script, so you know exactly what's inside.
+
+### Linux
+Most distros already have Python, so just copy the whole `netdoctor` folder and run `python3 netdoctor.py`.
+For a standalone binary, run `./build_linux.sh`. Build it on the oldest distro you'll use it on, because the binary won't run on systems with an older glibc than the builder's.
+A portable nmap can go in `nmap/nmap` next to the binary, but on Linux it's easier to just `sudo apt install nmap`.
+
+## Automatic builds
+
+Every push to `main` builds `NetDoctor.exe` on GitHub Actions. Download it from the **Actions** tab: open the latest run and grab the **NetDoctor-windows** artifact.
+To publish a release with a downloadable zip, push a version tag: `git tag v1.0 && git push origin v1.0`.

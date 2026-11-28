@@ -1,0 +1,223 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>NetDoctor</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/style.css">
+<script>window.ND_TOKEN = "__TOKEN__";</script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <svg viewBox="0 0 24 24" class="logo" aria-hidden="true"><path d="M2 12h4l2-6 4 12 2-6h8" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <span>NetDoctor</span>
+  </div>
+  <nav class="tabs" role="tablist">
+    <button class="tab-btn active" data-tab="diag">Network</button>
+    <button class="tab-btn" data-tab="device">Device</button>
+    <button class="tab-btn" data-tab="tools">Tools</button>
+    <button class="tab-btn" data-tab="nmap">Nmap</button>
+  </nav>
+  <div class="sys" id="sysinfo"></div>
+</header>
+
+<main>
+  <!-- ============================ DIAGNOSE ============================ -->
+  <section id="tab-diag" class="tab active">
+    <div class="hero">
+      <div>
+        <h1>Network health check</h1>
+        <p class="muted">Walks the path from your adapter to the router, the ISP and the open internet, then tells you where it breaks and how to fix it.</p>
+      </div>
+      <div class="hero-actions">
+        <button id="export" class="btn" disabled>Export report</button>
+        <button id="run-all" class="btn primary">Run full diagnosis</button>
+      </div>
+    </div>
+    <div id="verdict" class="verdict hidden"></div>
+    <div id="facts" class="facts hidden"></div>
+    <div id="checks" class="checks"></div>
+  </section>
+
+  <!-- ============================ DEVICE ============================ -->
+  <section id="tab-device" class="tab">
+    <div class="hero">
+      <div>
+        <h1>Device health &amp; security</h1>
+        <p class="muted">Checks this computer's hardware, stability and protection: disks, RAM, CPU, battery, drivers, crashes, firewall, antivirus, encryption, updates and exposed services.</p>
+      </div>
+      <div class="hero-actions">
+        <button id="dev-export" class="btn" disabled>Export report</button>
+        <button id="dev-run" class="btn primary">Check this device</button>
+      </div>
+    </div>
+    <div id="dev-admin-note" class="note hidden"></div>
+    <div id="dev-verdict" class="verdict hidden"></div>
+    <div id="dev-facts" class="facts hidden"></div>
+    <div class="group-head"><h3>Health</h3><span id="dev-health-sum"></span></div>
+    <div id="dev-health" class="checks"></div>
+    <div class="group-head"><h3>Security</h3><span id="dev-security-sum"></span></div>
+    <div id="dev-security" class="checks"></div>
+  </section>
+
+  <!-- ============================ TOOLS ============================ -->
+  <section id="tab-tools" class="tab">
+    <div class="panel toolbar">
+      <label class="field">
+        <span>Tool</span>
+        <select id="tool-sel">
+          <option value="ping">Ping</option>
+          <option value="traceroute">Traceroute</option>
+          <option value="dns">DNS lookup</option>
+          <option value="port">TCP port check</option>
+          <option value="http">HTTP / TLS check</option>
+          <option value="arp">ARP / neighbour table</option>
+        </select>
+      </label>
+      <label class="field grow" id="tool-target-wrap">
+        <span id="tool-target-label">Host</span>
+        <input id="tool-target" placeholder="e.g. 1.1.1.1 or example.com" autocomplete="off" spellcheck="false">
+      </label>
+      <div id="tool-opts" class="tool-opts"></div>
+      <div class="actions">
+        <button id="tool-stop" class="btn" disabled>Stop</button>
+        <button id="tool-run" class="btn primary">Run</button>
+      </div>
+    </div>
+    <p class="hint" id="tool-hint"></p>
+    <div class="console-wrap">
+      <div class="console-head"><code id="tool-cmd" class="muted">no command run yet</code><button class="btn small ghost" id="tool-clear">Clear</button></div>
+      <pre id="tool-out" class="console"></pre>
+    </div>
+  </section>
+
+  <!-- ============================ NMAP ============================ -->
+  <section id="tab-nmap" class="tab">
+    <div id="nmap-missing" class="notice hidden"></div>
+    <div class="nmap-grid">
+      <form id="nmap-form" class="panel nmap-form" autocomplete="off" onsubmit="return false">
+        <label class="field">
+          <span>Target(s)</span>
+          <div class="input-row">
+            <input id="nm-target" placeholder="192.168.1.0/24, 10.0.0.1-50, host.lan" spellcheck="false">
+            <button type="button" class="btn small" id="nm-lan" title="Fill in your local /24 subnet">My LAN</button>
+          </div>
+        </label>
+
+        <label class="field">
+          <span>Preset</span>
+          <select id="nm-preset">
+            <option value="">Custom</option>
+            <option value="sweep">Find devices on network (ping sweep)</option>
+            <option value="quick" selected>Quick scan (top 100 ports)</option>
+            <option value="standard">Standard + service versions</option>
+            <option value="full">All 65535 TCP ports</option>
+            <option value="intense">Intense (-A: OS, versions, scripts, traceroute)</option>
+            <option value="udp">UDP top 100</option>
+            <option value="vuln">Vulnerability scripts</option>
+            <option value="stealth">Stealth SYN scan</option>
+            <option value="firewall">Firewall rule mapping (ACK)</option>
+            <option value="web">Web server enumeration</option>
+            <option value="smb">SMB / Windows shares</option>
+          </select>
+        </label>
+
+        <div class="row2">
+          <label class="field">
+            <span>Scan technique</span>
+            <select id="nm-type">
+              <option value="">Default</option>
+              <option value="sS">-sS TCP SYN (stealth)</option>
+              <option value="sT">-sT TCP connect</option>
+              <option value="sA">-sA TCP ACK (firewall mapping)</option>
+              <option value="sF">-sF FIN</option>
+              <option value="sN">-sN Null</option>
+              <option value="sX">-sX Xmas</option>
+              <option value="sW">-sW Window</option>
+              <option value="sn">-sn Host discovery only</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Timing <b id="nm-timing-lbl">T3 normal</b></span>
+            <input type="range" id="nm-timing" min="0" max="5" value="3">
+          </label>
+        </div>
+
+        <div class="row2">
+          <label class="field">
+            <span>Ports</span>
+            <select id="nm-portmode">
+              <option value="default">Default (top 1000)</option>
+              <option value="fast">Fast (-F, top 100)</option>
+              <option value="top">Top N ports</option>
+              <option value="custom">Custom list</option>
+              <option value="all">All ports (-p-)</option>
+            </select>
+          </label>
+          <label class="field" id="nm-top-wrap"><span>Top N</span><input id="nm-top" type="number" min="1" max="65535" value="100"></label>
+          <label class="field" id="nm-ports-wrap"><span>Port list</span><input id="nm-ports" placeholder="22,80,443,8000-8100" spellcheck="false"></label>
+        </div>
+
+        <fieldset class="flags">
+          <legend>Options</legend>
+          <label title="Probe open ports to determine service/version"><input type="checkbox" id="nm-sV"> Service versions <code>-sV</code></label>
+          <label title="Run the default NSE script set"><input type="checkbox" id="nm-sC"> Default scripts <code>-sC</code></label>
+          <label title="Requires admin/root"><input type="checkbox" id="nm-O"> OS detection <code>-O</code></label>
+          <label title="Requires admin/root"><input type="checkbox" id="nm-udp"> Include UDP <code>-sU</code></label>
+          <label title="Treat all hosts as up; use when ping is blocked"><input type="checkbox" id="nm-Pn"> Skip host discovery <code>-Pn</code></label>
+          <label title="Faster; no reverse DNS"><input type="checkbox" id="nm-n"> No DNS resolution <code>-n</code></label>
+          <label><input type="checkbox" id="nm-open"> Only open ports <code>--open</code></label>
+          <label><input type="checkbox" id="nm-reason"> Show reason <code>--reason</code></label>
+          <label><input type="checkbox" id="nm-traceroute"> Traceroute <code>--traceroute</code></label>
+          <label><input type="checkbox" id="nm-v"> Verbose <code>-v</code></label>
+          <label><input type="checkbox" id="nm-6"> IPv6 <code>-6</code></label>
+        </fieldset>
+
+        <label class="field">
+          <span>NSE scripts <a href="https://nmap.org/nsedoc/" target="_blank" rel="noopener" class="muted">docs</a></span>
+          <input id="nm-scripts" list="nm-script-list" placeholder="e.g. vuln, default,safe, http-title, smb-os-discovery" spellcheck="false">
+          <datalist id="nm-script-list">
+            <option value="default"><option value="safe"><option value="vuln"><option value="discovery">
+            <option value="auth"><option value="banner"><option value="http-title,http-headers,http-methods">
+            <option value="ssl-cert,ssl-enum-ciphers"><option value="smb-os-discovery,smb-enum-shares,smb-security-mode">
+            <option value="dns-brute"><option value="broadcast-dhcp-discover"><option value="upnp-info">
+          </datalist>
+        </label>
+        <label class="field"><span>Script args</span><input id="nm-sargs" placeholder="e.g. http.useragent=Mozilla" spellcheck="false"></label>
+        <label class="field"><span>Extra arguments</span><input id="nm-extra" placeholder="e.g. --max-retries 1 --host-timeout 5m" spellcheck="false"></label>
+      </form>
+
+      <div class="nmap-right">
+        <div class="panel cmdbar">
+          <code id="nmap-cmd" class="cmdline">nmap</code>
+          <div class="actions">
+            <button class="btn small ghost" id="nmap-copy" title="Copy command">Copy</button>
+            <button class="btn" id="nmap-stop" disabled>Stop</button>
+            <button class="btn primary" id="nmap-run">Start scan</button>
+          </div>
+        </div>
+        <div id="nmap-notes" class="notes"></div>
+        <div class="progress hidden" id="nmap-progress"><div class="bar" id="nmap-bar"></div><span id="nmap-pct"></span></div>
+        <div class="subtabs">
+          <button class="sub-btn active" data-sub="results">Results</button>
+          <button class="sub-btn" data-sub="raw">Raw output</button>
+          <span class="spacer"></span>
+          <span id="nmap-status" class="muted small"></span>
+          <a id="nmap-html" class="btn small ghost hidden" href="#">HTML report</a>
+          <a id="nmap-xml" class="btn small ghost hidden" href="#">XML</a>
+        </div>
+        <div id="nmap-results" class="nmap-results"><div class="empty">Configure a scan on the left and hit <b>Start scan</b>.</div></div>
+        <pre id="nmap-raw" class="console hidden"></pre>
+        <div id="nmap-history" class="history"></div>
+      </div>
+    </div>
+    <p class="legal">Only scan hosts and networks you own or have explicit permission to test.</p>
+  </section>
+</main>
+
+<div id="toast" class="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

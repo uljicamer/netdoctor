@@ -1,0 +1,585 @@
+"use strict";
+const TOKEN = window.ND_TOKEN;
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+let INFO = {};
+
+// ---------------------------------------------------------------- utils
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const fmtFix = s => esc(s).replace(/`([^`]+)`/g, (_, c) => `<code class="cmd" title="Click to copy">${c}</code>`);
+const unesc = s => { const t = document.createElement("textarea"); t.innerHTML = s; return t.value; };
+
+function toast(msg) {
+  const t = $("#toast"); t.textContent = msg; t.classList.add("show");
+  clearTimeout(t._h); t._h = setTimeout(() => t.classList.remove("show"), 1400);
+}
+async function copy(text) {
+  try { await navigator.clipboard.writeText(text); }
+  catch { const ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select(); document.execCommand("copy"); ta.remove(); }
+  toast("Copied");
+}
+document.addEventListener("click", e => {
+  const c = e.target.closest("code.cmd");
+  if (c) { e.stopPropagation(); copy(unesc(c.innerHTML)); }
+});
+
+async function api(path, body) {
+  const opt = { method: body === undefined ? "GET" : "POST", headers: { "X-NetDoctor-Token": TOKEN } };
+  if (body !== undefined) { opt.headers["Content-Type"] = "application/json"; opt.body = JSON.stringify(body); }
+  const r = await fetch(path, opt);
+  const j = await r.json().catch(() => ({}));
+  if (!r.ok) throw new Error(j.error || r.statusText);
+  return j;
+}
+
+async function stream(path, body, onEvent) {
+  const r = await fetch(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", "X-NetDoctor-Token": TOKEN },
+    body: JSON.stringify(body),
+  });
+  if (!r.ok) { const j = await r.json().catch(() => ({})); throw new Error(j.error || r.statusText); }
+  const reader = r.body.getReader(), dec = new TextDecoder();
+  let buf = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buf += dec.decode(value, { stream: true });
+    let i;
+    while ((i = buf.indexOf("\n")) >= 0) {
+      const line = buf.slice(0, i); buf = buf.slice(i + 1);
+      if (line.trim()) onEvent(JSON.parse(line));
+    }
+  }
+}
+
+// ---------------------------------------------------------------- tabs
+$$(".tab-btn").forEach(b => b.onclick = () => {
+  $$(".tab-btn").forEach(x => x.classList.toggle("active", x === b));
+  $$(".tab").forEach(t => t.classList.toggle("active", t.id === "tab-" + b.dataset.tab));
+  location.hash = b.dataset.tab;
+});
+if (location.hash) { const b = $(`.tab-btn[data-tab="${location.hash.slice(1)}"]`); if (b) b.click(); }
+
+// ---------------------------------------------------------------- info
+async function loadInfo() {
+  INFO = await api("/api/info");
+  $("#sysinfo").innerHTML = [
+    `<span class="chip">${esc(INFO.hostname)}</span>`,
+    `<span class="chip">${esc(INFO.os)}</span>`,
+    `<span class="chip ${INFO.admin ? "good" : "bad"}" title="${INFO.admin ? "" : "Some nmap scans (SYN, UDP, OS) need admin/root"}">${INFO.admin ? "admin" : "not admin"}</span>`,
+    `<span class="chip ${INFO.nmap ? "good" : "bad"}">${INFO.nmap ? "nmap " + esc(INFO.nmap) : "nmap missing"}</span>`,
+  ].join("");
+  if (!INFO.admin) {
+    const n = $("#dev-admin-note");
+    n.textContent = `Running without admin rights: disk wear/temperature, some security settings and full log access will be limited. Restart NetDoctor ${INFO.oskey === "win" ? "with \"Run as admin\"" : "with sudo"} for complete results.`;
+    n.classList.remove("hidden");
+  }
+  if (!INFO.nmap) {
+    const how = {
+      win: `Download the installer from <a href="https://nmap.org/download.html#windows" target="_blank" rel="noopener">nmap.org</a> (it includes Npcap), then restart NetDoctor.`,
+      linux: `Install it with <code>sudo apt install nmap</code> (Debian/Ubuntu), <code>sudo dnf install nmap</code> (Fedora) or <code>sudo pacman -S nmap</code> (Arch), then restart NetDoctor.`,
+      mac: `Install it with <code>brew install nmap</code> or the .dmg from <a href="https://nmap.org/download.html#macosx" target="_blank" rel="noopener">nmap.org</a>, then restart NetDoctor.`,
+    }[INFO.oskey];
+    const n = $("#nmap-missing"); n.innerHTML = `<b>nmap isn't installed.</b> ${how} You can still build commands below.`; n.classList.remove("hidden");
+    $("#nmap-run").disabled = true;
+  }
+}
+
+// ---------------------------------------------------------------- check suites (Network + Device tabs)
+let ALLCHECKS = [];
+const LABEL = { pass: "PASS", warn: "WARN", fail: "FAIL", info: "INFO", skip: "SKIP", running: "", idle: "—" };
+
+function Suite(o) {
+  // o: {groups:[...], lists:{group:el}, verdictEl, factsEl, runBtn, exportBtn, title, verdict(S), facts(S), after(S)}
+  const S = { checks: [], results: {}, running: false, lastRun: null, ...o };
+  S.init = () => {
+    S.checks = ALLCHECKS.filter(c => S.groups.includes(c.group));
+    for (const g of S.groups) {
+      S.lists[g].innerHTML = S.checks.filter(c => c.group === g).map(c => `
+        <div class="check" id="chk-${c.id}" data-status="idle">
+          <div class="chk-head">
+            <span class="pill">—</span>
+            <div class="chk-title"><b>${esc(c.name)}</b><span class="chk-sum">${esc(c.desc)}</span></div>
+            <span class="chk-ms"></span>
+            <button class="btn small ghost rerun" data-id="${c.id}">Run</button>
+            <span class="caret">▸</span>
+          </div>
+          <div class="chk-body"></div>
+        </div>`).join("");
+    }
+    S.checks.forEach(c => {
+      const el = $("#chk-" + c.id);
+      $(".chk-head", el).onclick = e => { if (!e.target.closest(".rerun")) el.classList.toggle("open"); };
+      $(".rerun", el).onclick = async () => { if (S.running) return; await S.runOne(c.id); S.refresh(); };
+    });
+    S.runBtn.onclick = S.runAll;
+    S.exportBtn.onclick = S.export;
+  };
+  S.setStatus = (id, st) => {
+    const el = $("#chk-" + id); el.dataset.status = st;
+    const p = $(".pill", el); p.className = "pill " + st; p.textContent = LABEL[st] ?? st.toUpperCase();
+  };
+  S.runOne = async id => {
+    const el = $("#chk-" + id);
+    S.setStatus(id, "running");
+    $(".chk-sum", el).textContent = "Running…";
+    let r;
+    try { r = await api("/api/check/" + id, {}); }
+    catch (e) { r = { status: "fail", summary: "Request failed: " + e.message, fixes: [], details: "", data: {} }; }
+    S.results[id] = r;
+    S.setStatus(id, r.status);
+    $(".chk-sum", el).textContent = r.summary;
+    $(".chk-ms", el).textContent = r.ms != null ? (r.ms / 1000).toFixed(1) + "s" : "";
+    let body = "";
+    if (r.fixes?.length) body += `<div class="fixes"><h4>Suggested fixes</h4><ol>${r.fixes.map(f => `<li>${fmtFix(f)}</li>`).join("")}</ol></div>`;
+    if (r.details) body += `<details><summary>Raw output</summary><pre class="console" style="min-height:0">${esc(r.details)}</pre></details>`;
+    if (!body) body = `<span class="muted small">No further details.</span>`;
+    $(".chk-body", el).innerHTML = body;
+    el.classList.toggle("open", r.status === "fail" || r.status === "warn");
+  };
+  S.refresh = () => { S.renderFacts(); S.renderVerdict(); S.after?.(S); };
+  S.runAll = async () => {
+    if (S.running) return;
+    S.running = true;
+    const label = S.runBtn.textContent;
+    S.runBtn.disabled = true; S.exportBtn.disabled = true; S.runBtn.textContent = "Checking…";
+    S.results = {};
+    S.checks.forEach(c => { S.setStatus(c.id, "idle"); const el = $("#chk-" + c.id); el.classList.remove("open"); $(".chk-sum", el).textContent = c.desc; $(".chk-ms", el).textContent = ""; });
+    const v = S.verdictEl; v.className = "verdict running";
+    for (let i = 0; i < S.checks.length; i++) {
+      v.innerHTML = `<div class="v-icon">⋯</div><div><h2>Running check ${i + 1} of ${S.checks.length}</h2><p>${esc(S.checks[i].name)}</p></div>`;
+      await S.runOne(S.checks[i].id);
+      S.renderFacts(); S.after?.(S);
+    }
+    S.lastRun = new Date();
+    S.renderVerdict();
+    S.running = false;
+    S.runBtn.disabled = false; S.exportBtn.disabled = false; S.runBtn.textContent = "Run again";
+  };
+  S.renderFacts = () => {
+    const facts = S.facts(S).filter(f => f[1] != null && f[1] !== "");
+    S.factsEl.classList.toggle("hidden", !facts.length);
+    S.factsEl.innerHTML = facts.map(([k, v]) => `<div class="fact"><div class="k">${k}</div><div class="v">${esc(v)}</div></div>`).join("");
+  };
+  S.renderVerdict = () => {
+    const [cls, icon, title, text] = S.verdict(S);
+    S.verdictEl.className = "verdict " + cls;
+    S.verdictEl.innerHTML = `<div class="v-icon">${icon}</div><div><h2>${esc(title)}</h2><p>${esc(text)}</p></div>`;
+  };
+  S.export = () => {
+    const lines = [`NetDoctor ${S.title} report: ${(S.lastRun || new Date()).toLocaleString()}`, `Host: ${INFO.hostname}  OS: ${INFO.os}`, ""];
+    lines.push("VERDICT: " + ($("h2", S.verdictEl)?.textContent || ""), $("p", S.verdictEl)?.textContent || "", "");
+    for (const g of S.groups) {
+      if (S.groups.length > 1) lines.push(`==== ${g.toUpperCase()} ====`, "");
+      for (const c of S.checks.filter(c => c.group === g)) {
+        const r = S.results[c.id]; if (!r) continue;
+        lines.push(`[${r.status.toUpperCase()}] ${c.name}`, `    ${r.summary}`);
+        r.fixes?.forEach(f => lines.push("    - " + f.replace(/`/g, "")));
+        if (r.details) lines.push("", r.details.split("\n").map(l => "    | " + l).join("\n"));
+        lines.push("");
+      }
+    }
+    download(lines.join("\n"), `netdoctor-${S.title.toLowerCase()}-${stamp()}.txt`, "text/plain");
+  };
+  return S;
+}
+
+function stamp() { return new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-"); }
+function download(text, name, type) {
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(new Blob([text], { type }));
+  a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000);
+}
+
+// ---- Network suite
+const NET = Suite({
+  title: "Network", groups: ["network"], lists: { network: $("#checks") },
+  verdictEl: $("#verdict"), factsEl: $("#facts"), runBtn: $("#run-all"), exportBtn: $("#export"),
+  facts: S => {
+    const d = id => S.results[id]?.data || {};
+    const lat = d("latency").internet;
+    return [
+      ["Local IP", d("interfaces").local_ip], ["Interface", d("interfaces").interface], ["Gateway", d("interfaces").gateway],
+      ["DNS servers", (d("dns").servers || []).slice(0, 3).join(", ")], ["Public IP", d("https").public_ip], ["Country", d("https").country],
+      ["Latency", lat?.avg != null ? `${lat.avg} ms` : null], ["Wi-Fi", d("wifi").ssid ? `${d("wifi").ssid} (${d("wifi").signal}%)` : null], ["MTU", d("mtu").mtu],
+    ];
+  },
+  verdict: S => {
+    const s = id => S.results[id]?.status;
+    if (s("interfaces") === "fail") return ["fail", "✕", "No working network connection", "Your device doesn't have a usable IP address. The problem is the adapter, cable/Wi-Fi association or DHCP, not the internet."];
+    if (s("gateway") === "fail") return ["fail", "✕", "Can't reach your router", "The device is on a network but can't talk to the router. Check the Wi-Fi/cable and restart the router."];
+    if (s("internet") === "fail") return ["fail", "✕", "Router OK, internet down", "Your local network works, but nothing gets past the router. It's a modem, line or ISP problem."];
+    if (s("dns") === "fail") return ["fail", "✕", "Internet works, DNS is broken", "Connectivity is fine by IP address, but names don't resolve. Switching DNS servers usually fixes this immediately."];
+    if (s("http") === "warn") return ["warn", "!", "Captive portal detected", "This network wants you to log in or accept terms before it lets traffic through."];
+    if (s("https") === "fail" || s("clock") === "fail") return ["fail", "✕", "Secure connections are failing", "HTTPS doesn't work properly. Check the system clock and any antivirus HTTPS scanning."];
+    const fails = S.checks.filter(c => s(c.id) === "fail"), warns = S.checks.filter(c => s(c.id) === "warn");
+    if (fails.length || warns.length)
+      return [fails.length ? "fail" : "warn", "!", "Connected, with issues", `The basics work, but there are problems with: ${[...fails, ...warns].map(c => c.name).join(", ")}. Open the flagged checks for fixes.`];
+    return ["pass", "✓", "Everything looks healthy", "Adapter, router, internet, DNS, web and TLS all check out. If something still feels off, it's likely the specific site or app, or something intermittent, so rerun when it happens."];
+  },
+});
+
+// ---- Device suite
+function secScore(S) {
+  const w = { pass: 1, info: 1, warn: 0.5, fail: 0 };
+  const rs = S.checks.filter(c => c.group === "security").map(c => S.results[c.id]?.status).filter(st => st in w);
+  return rs.length ? Math.round(100 * rs.reduce((a, st) => a + w[st], 0) / rs.length) : null;
+}
+const DEV = Suite({
+  title: "Device", groups: ["health", "security"], lists: { health: $("#dev-health"), security: $("#dev-security") },
+  verdictEl: $("#dev-verdict"), factsEl: $("#dev-facts"), runBtn: $("#dev-run"), exportBtn: $("#dev-export"),
+  facts: S => {
+    const d = id => S.results[id]?.data || {};
+    const sc = secScore(S);
+    return [
+      ["Model", d("sysinfo").model], ["OS", d("sysinfo").os], ["CPU", d("sysinfo").cpu], ["RAM", d("sysinfo").ram_h],
+      ["Uptime", d("sysinfo").uptime_h], ["RAM used", d("memory").used_pct != null ? d("memory").used_pct + "%" : null],
+      ["System drive free", d("disks").system_free], ["Battery health", d("battery").health != null ? d("battery").health + "%" : null],
+      ["Security score", sc != null ? sc + " / 100" : null],
+    ];
+  },
+  after: S => {
+    for (const g of ["health", "security"]) {
+      const cs = S.checks.filter(c => c.group === g).map(c => S.results[c.id]?.status);
+      const f = cs.filter(x => x === "fail").length, w = cs.filter(x => x === "warn").length, done = cs.filter(Boolean).length;
+      $(`#dev-${g}-sum`).innerHTML = !done ? "" :
+        (f ? `<span class="chip bad-red">${f} problem${f > 1 ? "s" : ""}</span>` : "") + (w ? `<span class="chip bad">${w} warning${w > 1 ? "s" : ""}</span>` : "") +
+        (!f && !w ? `<span class="chip good">all good</span>` : "") + (g === "security" && secScore(S) != null ? `<span class="chip">score ${secScore(S)}/100</span>` : "");
+    }
+  },
+  verdict: S => {
+    const by = g => S.checks.filter(c => c.group === g);
+    const st = id => S.results[id]?.status;
+    const fails = S.checks.filter(c => st(c.id) === "fail"), warns = S.checks.filter(c => st(c.id) === "warn");
+    const sc = secScore(S);
+    if (st("smart") === "fail") return ["fail", "✕", "A drive is failing: back up now", "The disk health check found a failing or erroring drive. Copy your important files off it before anything else."];
+    if (fails.length) return ["fail", "✕", `${fails.length} problem${fails.length > 1 ? "s" : ""} need attention`, `Problems: ${fails.map(c => c.name).join(", ")}${warns.length ? `. Warnings: ${warns.map(c => c.name).join(", ")}` : ""}. Security score ${sc ?? "?"}/100.`];
+    if (warns.length) return ["warn", "!", "Mostly fine, a few things to tidy up", `Warnings: ${warns.map(c => c.name).join(", ")}. Security score ${sc ?? "?"}/100.`];
+    return ["pass", "✓", "Device is healthy and well protected", `No hardware, stability or security problems found. Security score ${sc ?? "?"}/100.`];
+  },
+});
+
+// ---------------------------------------------------------------- tools
+const TOOLS = {
+  ping: { label: "Host", ph: "1.1.1.1 or example.com", hint: "Sends ICMP echo requests. Loss or unstable times point to a bad link.",
+    opts: `<label class="field"><span>Count</span><input id="o-count" type="number" min="1" max="100" value="4"></label>` },
+  traceroute: { label: "Host", ph: "1.1.1.1", hint: "Shows every router hop to the target. Where latency jumps or * * * starts is where the problem begins (some hops ignore probes; that's normal if later hops answer).",
+    opts: `<label class="field"><span>Max hops</span><input id="o-hops" type="number" min="1" max="64" value="30"></label>` },
+  dns: { label: "Name", ph: "example.com (or an IP for PTR)", hint: "Query DNS records. Set a server (e.g. 1.1.1.1) to compare your resolver against a public one.",
+    opts: `<label class="field"><span>Type</span><select id="o-type">${["A","AAAA","MX","TXT","NS","CNAME","SOA","PTR","SRV","CAA"].map(t => `<option>${t}</option>`).join("")}</select></label>
+           <label class="field"><span>Server</span><input id="o-server" placeholder="default"></label>` },
+  port: { label: "Host", ph: "192.168.1.1", hint: "Plain TCP connect test: open = something listening, closed = host replied with refusal, filtered = no answer (firewall).",
+    opts: `<label class="field wide"><span>Ports</span><input id="o-ports" value="22,53,80,443,445,3389,8080"></label>
+           <label class="field"><span>Timeout (s)</span><input id="o-timeout" type="number" step="0.5" min="0.5" max="10" value="2"></label>` },
+  http: { label: "URL", ph: "https://example.com", hint: "Follows redirects hop by hop, shows status codes, key headers, and TLS certificate details.", opts: "" },
+  arp: { label: "", ph: "", hint: "Devices this machine has recently talked to on the local network (IP ↔ MAC). Run an nmap ping sweep first to populate it.", opts: "", noTarget: true },
+};
+let toolJob = null;
+
+function renderToolOpts() {
+  const t = TOOLS[$("#tool-sel").value];
+  $("#tool-opts").innerHTML = t.opts;
+  $("#tool-target-label").textContent = t.label;
+  $("#tool-target").placeholder = t.ph;
+  $("#tool-target-wrap").classList.toggle("hidden", !!t.noTarget);
+  $("#tool-hint").textContent = t.hint;
+}
+$("#tool-sel").onchange = renderToolOpts;
+renderToolOpts();
+
+function consoleAppend(pre, text, cls) {
+  const atBottom = pre.scrollHeight - pre.scrollTop - pre.clientHeight < 40;
+  if (cls) { const s = document.createElement("span"); s.className = cls; s.textContent = text + "\n"; pre.appendChild(s); }
+  else pre.appendChild(document.createTextNode(text + "\n"));
+  if (atBottom) pre.scrollTop = pre.scrollHeight;
+}
+
+async function runTool() {
+  const tool = $("#tool-sel").value;
+  const val = id => $(id)?.value;
+  const body = { tool, target: $("#tool-target").value.trim(),
+    opts: { count: val("#o-count"), hops: val("#o-hops"), type: val("#o-type"), server: val("#o-server"), ports: val("#o-ports"), timeout: val("#o-timeout") } };
+  if (!TOOLS[tool].noTarget && !body.target) { $("#tool-target").focus(); return toast("Enter a target"); }
+  const out = $("#tool-out");
+  out.textContent = "";
+  $("#tool-run").disabled = true; $("#tool-stop").disabled = false;
+  const t0 = performance.now();
+  try {
+    await stream("/api/tool", body, ev => {
+      if (ev.type === "start") { toolJob = ev.job; $("#tool-cmd").textContent = "$ " + ev.cmd; }
+      else if (ev.type === "line") consoleAppend(out, ev.text);
+      else if (ev.type === "error") consoleAppend(out, "Error: " + ev.error, "err-line");
+      else if (ev.type === "end") consoleAppend(out, `\n[${ev.stopped ? "stopped" : "exit " + ev.code} · ${((performance.now() - t0) / 1000).toFixed(1)}s]`, "sys-line");
+    });
+  } catch (e) { consoleAppend(out, "Error: " + e.message, "err-line"); }
+  toolJob = null;
+  $("#tool-run").disabled = false; $("#tool-stop").disabled = true;
+}
+$("#tool-run").onclick = runTool;
+$("#tool-target").onkeydown = e => { if (e.key === "Enter") runTool(); };
+$("#tool-stop").onclick = () => toolJob && api("/api/stop", { job: toolJob });
+$("#tool-clear").onclick = () => { $("#tool-out").textContent = ""; };
+
+// ---------------------------------------------------------------- nmap
+const TIMING = ["T0 paranoid", "T1 sneaky", "T2 polite", "T3 normal", "T4 aggressive", "T5 insane"];
+const FLAGS = ["sV", "sC", "O", "Pn", "n", "open", "reason", "traceroute", "v", "6"];
+const PRESETS = {
+  sweep:    { type: "sn", timing: 4, flags: [] },
+  quick:    { portmode: "fast", timing: 4, flags: [] },
+  standard: { timing: 4, flags: ["sV"] },
+  full:     { portmode: "all", timing: 4, flags: ["open"] },
+  intense:  { timing: 4, flags: ["sV", "sC", "O", "traceroute", "v"] },
+  udp:      { udp: true, portmode: "top", top: 100, timing: 4, flags: ["sV"] },
+  vuln:     { timing: 4, flags: ["sV"], scripts: "vuln" },
+  stealth:  { type: "sS", timing: 3, flags: [] },
+  firewall: { type: "sA", timing: 4, flags: ["reason"] },
+  web:      { portmode: "custom", ports: "80,443,8000,8008,8080,8443,8888", timing: 4, flags: ["sV", "open"], scripts: "http-title,http-headers,http-methods,ssl-cert" },
+  smb:      { portmode: "custom", ports: "139,445", timing: 4, flags: ["sV"], scripts: "smb-os-discovery,smb-enum-shares,smb-security-mode,smb2-security-mode" },
+};
+const PORT_NOTES = {
+  21: "FTP: cleartext credentials", 23: "Telnet: cleartext, disable it", 25: "SMTP", 53: "DNS: check it's not an open resolver",
+  69: "TFTP: no auth", 80: "HTTP: look for admin panels", 110: "POP3 cleartext", 111: "RPCbind", 135: "MS RPC",
+  137: "NetBIOS", 139: "NetBIOS/SMB", 143: "IMAP cleartext", 161: "SNMP: try default community strings", 389: "LDAP",
+  445: "SMB: never expose to the internet", 512: "rexec", 513: "rlogin", 514: "rsh/syslog", 873: "rsync: check anonymous modules",
+  1433: "MSSQL", 1521: "Oracle DB", 1883: "MQTT: often no auth", 1900: "UPnP/SSDP", 2049: "NFS: check exports",
+  2375: "Docker API unencrypted: critical", 3306: "MySQL", 3389: "RDP: brute-force target, put behind VPN",
+  5000: "UPnP/dev server", 5432: "PostgreSQL", 5555: "Android ADB: critical", 5900: "VNC: often weak auth",
+  6379: "Redis: often no auth", 7547: "TR-069 ISP management", 8080: "HTTP alt / proxy", 8443: "HTTPS alt / admin",
+  9100: "Raw printing (JetDirect)", 9200: "Elasticsearch: often no auth", 11211: "Memcached", 27017: "MongoDB: often no auth",
+};
+let nmapJob = null, nmapHistory = [], buildTimer = null, currentScan = null;
+
+function setPreset(name) {
+  const p = PRESETS[name]; if (!p) return;
+  $("#nm-type").value = p.type || "";
+  $("#nm-udp").checked = !!p.udp;
+  $("#nm-portmode").value = p.portmode || "default";
+  if (p.top) $("#nm-top").value = p.top;
+  if (p.ports) $("#nm-ports").value = p.ports;
+  $("#nm-timing").value = p.timing ?? 3;
+  FLAGS.forEach(f => $("#nm-" + f).checked = (p.flags || []).includes(f));
+  $("#nm-scripts").value = p.scripts || "";
+  $("#nm-sargs").value = ""; $("#nm-extra").value = "";
+  nmFormChanged(false);
+}
+
+function nmOpts() {
+  const flags = {}; FLAGS.forEach(f => flags[f] = $("#nm-" + f).checked);
+  return {
+    target: $("#nm-target").value.trim(), scan_type: $("#nm-type").value, udp: $("#nm-udp").checked,
+    port_mode: $("#nm-portmode").value, top_ports: +$("#nm-top").value, ports: $("#nm-ports").value,
+    timing: +$("#nm-timing").value, flags, scripts: $("#nm-scripts").value, script_args: $("#nm-sargs").value, extra: $("#nm-extra").value,
+  };
+}
+
+function nmFormChanged(clearPreset = true) {
+  if (clearPreset) $("#nm-preset").value = "";
+  const pm = $("#nm-portmode").value, sweep = $("#nm-type").value === "sn";
+  $("#nm-top-wrap").classList.toggle("hidden", pm !== "top" || sweep);
+  $("#nm-ports-wrap").classList.toggle("hidden", pm !== "custom" || sweep);
+  $("#nm-portmode").disabled = sweep;
+  $("#nm-timing-lbl").textContent = TIMING[$("#nm-timing").value];
+  clearTimeout(buildTimer);
+  buildTimer = setTimeout(buildPreview, 150);
+}
+
+async function buildPreview() {
+  const o = nmOpts();
+  const preview = { ...o, target: o.target || "<target>" };
+  const notes = $("#nmap-notes");
+  try {
+    const r = await api("/api/nmap/build", o.target ? o : { ...preview, target: "TARGET" });
+    $("#nmap-cmd").textContent = o.target ? r.cmd : r.cmd.replace(/TARGET$/, "<target>");
+    const n = [...r.notes];
+    if (r.needs_root.length && !r.admin) n.unshift(`${r.needs_root.join(", ")} need${r.needs_root.length > 1 ? "" : "s"} admin/root. Restart NetDoctor ${INFO.oskey === "win" ? "from an Administrator terminal" : "with sudo"}, or nmap will refuse to run.`);
+    notes.innerHTML = n.map(x => `<div class="note">${esc(x)}</div>`).join("");
+    $("#nmap-run").disabled = !INFO.nmap || !!nmapJob;
+  } catch (e) {
+    notes.innerHTML = `<div class="note err">${esc(e.message)}</div>`;
+    $("#nmap-run").disabled = true;
+  }
+}
+
+$("#nm-preset").onchange = e => setPreset(e.target.value);
+$$("#nmap-form input, #nmap-form select").forEach(el => {
+  if (el.id === "nm-preset") return;
+  el.addEventListener(el.type === "checkbox" || el.tagName === "SELECT" || el.type === "range" ? "change" : "input", () => nmFormChanged(el.id !== "nm-target"));
+  if (el.type === "range") el.addEventListener("input", () => nmFormChanged(true));
+});
+$("#nm-target").addEventListener("keydown", e => { if (e.key === "Enter" && !$("#nmap-run").disabled) runNmap(); });
+$("#nm-lan").onclick = () => { if (INFO.subnet) { $("#nm-target").value = INFO.subnet; nmFormChanged(false); } else toast("Couldn't detect your subnet"); };
+$("#nmap-copy").onclick = () => copy($("#nmap-cmd").textContent);
+$$(".sub-btn").forEach(b => b.onclick = () => {
+  $$(".sub-btn").forEach(x => x.classList.toggle("active", x === b));
+  $("#nmap-results").classList.toggle("hidden", b.dataset.sub !== "results");
+  $("#nmap-raw").classList.toggle("hidden", b.dataset.sub !== "raw");
+});
+
+async function runNmap() {
+  const o = nmOpts();
+  if (!o.target) { $("#nm-target").focus(); return toast("Enter a target"); }
+  const raw = $("#nmap-raw"), prog = $("#nmap-progress");
+  raw.textContent = "";
+  $("#nmap-results").innerHTML = `<div class="empty">Scanning… results appear when nmap finishes. Watch <b>Raw output</b> for live progress.</div>`;
+  $("#nmap-xml").classList.add("hidden"); $("#nmap-html").classList.add("hidden");
+  prog.classList.remove("hidden"); prog.classList.add("indet");
+  $("#nmap-bar").style.width = "0"; $("#nmap-pct").textContent = "starting…";
+  $("#nmap-run").disabled = true; $("#nmap-stop").disabled = false;
+  $("#nmap-status").textContent = "";
+  const t0 = performance.now();
+  let job = null, cmd = "", result = null, stopped = false, code = null;
+  const tick = setInterval(() => $("#nmap-status").textContent = `running ${((performance.now() - t0) / 1000).toFixed(0)}s`, 1000);
+  try {
+    await stream("/api/nmap/scan", o, ev => {
+      if (ev.type === "start") { job = nmapJob = ev.job; cmd = ev.cmd; consoleAppend(raw, "$ " + ev.cmd + "\n", "sys-line"); }
+      else if (ev.type === "line") {
+        if (/^Stats: |^(SYN|Connect|UDP|Service|NSE|Ping|ARP|Parallel DNS|OS).*Timing: About/.test(ev.text)) return;
+        consoleAppend(raw, ev.text, /QUITTING|requires root|Failed to/i.test(ev.text) ? "err-line" : null);
+      }
+      else if (ev.type === "progress") {
+        prog.classList.remove("indet");
+        $("#nmap-bar").style.width = ev.pct + "%";
+        $("#nmap-pct").textContent = `${ev.pct.toFixed(1)}%${ev.remaining ? " · " + ev.remaining + " left" : ""}`;
+      }
+      else if (ev.type === "result") result = ev;
+      else if (ev.type === "error") consoleAppend(raw, "Error: " + ev.error, "err-line");
+      else if (ev.type === "end") { stopped = ev.stopped; code = ev.code; }
+    });
+  } catch (e) {
+    consoleAppend(raw, "Error: " + e.message, "err-line");
+  }
+  clearInterval(tick);
+  nmapJob = null;
+  prog.classList.add("hidden");
+  $("#nmap-stop").disabled = true;
+  buildPreview();
+  const secs = ((performance.now() - t0) / 1000).toFixed(1);
+  $("#nmap-status").textContent = stopped ? `stopped after ${secs}s` : `finished in ${secs}s${code ? " (exit " + code + ")" : ""}`;
+  if (result) {
+    renderNmap(result);
+    currentScan = { job, cmd, result, raw: raw.textContent, when: new Date() };
+    $("#nmap-xml").dataset.job = job; $("#nmap-xml").classList.remove("hidden"); $("#nmap-html").classList.remove("hidden");
+    nmapHistory.unshift(currentScan);
+    nmapHistory = nmapHistory.slice(0, 15);
+    renderHistory();
+  } else {
+    $("#nmap-results").innerHTML = `<div class="empty">${stopped ? "Scan stopped." : "No results. Check <b>Raw output</b> for errors."}</div>`;
+    if (!stopped) $(".sub-btn[data-sub=raw]").click();
+  }
+}
+
+$("#nmap-run").onclick = runNmap;
+$("#nmap-stop").onclick = () => nmapJob && api("/api/stop", { job: nmapJob });
+$("#nmap-xml").onclick = async e => {
+  e.preventDefault();
+  const r = await fetch("/api/nmap/xml/" + e.target.dataset.job, { headers: { "X-NetDoctor-Token": TOKEN } });
+  if (!r.ok) return toast("XML no longer available");
+  const a = document.createElement("a"); a.href = URL.createObjectURL(await r.blob());
+  a.download = `nmap-${new Date().toISOString().slice(0, 16).replace(/[:T]/g, "-")}.xml`; a.click();
+};
+
+$("#nmap-html").onclick = e => {
+  e.preventDefault();
+  if (!currentScan) return;
+  download(nmapReportHtml(currentScan), `nmap-report-${stamp()}.html`, "text/html");
+};
+
+function nmapReportHtml(sc) {
+  const r = sc.result;
+  const up = r.hosts.filter(h => h.state === "up");
+  const openN = r.hosts.reduce((n, h) => n + h.ports.filter(p => p.state === "open").length, 0);
+  const css = `body{font:14px/1.5 system-ui,Segoe UI,Roboto,sans-serif;margin:32px;color:#1b2430;background:#fff}h1{margin:0 0 4px;font-size:22px}
+  .meta{color:#5b6878;margin-bottom:18px}.cmd{font-family:ui-monospace,Consolas,monospace;background:#f2f5f8;padding:8px 12px;border-radius:6px;word-break:break-all}
+  .sum span{display:inline-block;margin:10px 8px 18px 0;padding:3px 10px;border:1px solid #d3dbe4;border-radius:99px;font-size:13px}
+  .host{border:1px solid #d3dbe4;border-radius:8px;margin:0 0 16px;overflow:hidden;page-break-inside:avoid}
+  .hh{background:#f2f5f8;padding:8px 14px;border-bottom:1px solid #d3dbe4}.hh b{font-family:ui-monospace,Consolas,monospace;font-size:15px}.hh small{color:#5b6878;margin-left:10px}
+  .x{padding:6px 14px;color:#5b6878;font-size:13px;border-bottom:1px solid #e6ebf0}
+  table{width:100%;border-collapse:collapse;font-size:13px}th{text-align:left;background:#fafbfc;color:#5b6878;font-weight:600;font-size:11px;text-transform:uppercase;padding:6px 14px}
+  td{padding:5px 14px;border-top:1px solid #e6ebf0;vertical-align:top}.open{color:#11804f;font-weight:600}.filtered{color:#a86500}.risk{color:#b54700}
+  pre{white-space:pre-wrap;background:#f7f9fb;border:1px solid #e6ebf0;border-radius:4px;padding:6px 8px;margin:4px 0;font-size:12px}
+  .foot{color:#8a96a5;font-size:12px;margin-top:24px}`;
+  const hosts = up.map(h => {
+    const meta = [h.hostnames.join(", "), h.mac && `${h.mac}${h.vendor ? " (" + h.vendor + ")" : ""}`].filter(Boolean).join(" · ");
+    let s = `<div class="host"><div class="hh"><b>${esc(h.ip)}</b><small>${esc(meta)}</small></div>`;
+    if (h.os.length) s += `<div class="x">OS guess: ${h.os.map(o => `${esc(o.name)} (${esc(o.accuracy)}%)`).join(" · ")}</div>`;
+    if (h.ports.length) s += `<table><tr><th>Port</th><th>State</th><th>Service</th><th>Version / scripts</th><th>Notes</th></tr>` + h.ports.map(p =>
+      `<tr><td>${p.port}/${esc(p.proto)}</td><td class="${esc(p.state.split("|")[0])}">${esc(p.state)}</td><td>${esc((p.tunnel ? p.tunnel + "/" : "") + p.service)}</td>
+       <td>${esc(p.version)}${p.scripts.map(x => `<div><small>${esc(x.id)}</small><pre>${esc(x.output)}</pre></div>`).join("")}</td>
+       <td class="risk">${p.state === "open" && PORT_NOTES[p.port] ? esc(PORT_NOTES[p.port]) : ""}</td></tr>`).join("") + `</table>`;
+    const ex = h.extraports.map(e => `${e.count} ${e.state}`).join(", ");
+    if (ex) s += `<div class="x">Not shown: ${esc(ex)} ports</div>`;
+    if (h.hostscripts.length) s += `<div class="x">${h.hostscripts.map(x => `<small>${esc(x.id)}</small><pre>${esc(x.output)}</pre>`).join("")}</div>`;
+    if (h.trace.length) s += `<div class="x">Trace: ${h.trace.map(t => `${esc(t.ttl)}. ${esc(t.ip)}`).join(" → ")}</div>`;
+    return s + `</div>`;
+  }).join("") || `<p>No hosts responded.</p>`;
+  return `<!doctype html><html><head><meta charset="utf-8"><title>Nmap report ${esc(sc.when.toLocaleString())}</title><style>${css}</style></head><body>
+  <h1>Nmap scan report</h1><div class="meta">${esc(sc.when.toLocaleString())} · from ${esc(INFO.hostname)}</div>
+  <div class="cmd">$ ${esc(sc.cmd)}</div>
+  <div class="sum"><span>${r.up ?? up.length} hosts up</span><span>${r.total ?? r.hosts.length} scanned</span><span>${openN} open ports</span>${r.elapsed ? `<span>${esc(r.elapsed)} s</span>` : ""}</div>
+  ${hosts}<div class="foot">Generated by NetDoctor</div></body></html>`;
+}
+
+function renderNmap(res) {
+  const up = res.hosts.filter(h => h.state === "up");
+  const anyPorts = res.hosts.some(h => h.ports.length || h.extraports.length);
+  let html = `<div class="scan-sum">
+    <span class="chip good">${res.up ?? up.length} up</span>
+    <span class="chip">${res.total ?? res.hosts.length} scanned</span>
+    <span class="chip">${res.hosts.reduce((n, h) => n + h.ports.filter(p => p.state === "open").length, 0)} open ports</span>
+    ${res.elapsed ? `<span class="chip">${esc(res.elapsed)}s</span>` : ""}
+  </div>`;
+  if (!up.length) {
+    html += `<div class="empty">No hosts responded. If you know the host is up, it's probably blocking ping. Try enabling <b>-Pn</b>.</div>`;
+  } else if (!anyPorts) {
+    html += `<div class="host"><table class="sweep-table"><tr><th>IP</th><th>Hostname</th><th>MAC</th><th>Vendor</th><th>Reason</th></tr>
+      ${up.map(h => `<tr><td>${esc(h.ip)}</td><td>${esc(h.hostnames.join(", ") || "—")}</td><td class="mono">${esc(h.mac || "—")}</td><td>${esc(h.vendor || "—")}</td><td class="muted">${esc(h.reason)}</td></tr>`).join("")}
+    </table></div>`;
+  } else {
+    html += up.map(renderHost).join("");
+  }
+  $("#nmap-results").innerHTML = html;
+}
+
+function renderHost(h) {
+  const meta = [h.hostnames.join(", "), h.mac && `${h.mac}${h.vendor ? " (" + h.vendor + ")" : ""}`].filter(Boolean).join(" · ");
+  const extras = h.extraports.map(e => `${e.count} ${e.state}`).join(", ");
+  let html = `<div class="host"><div class="host-head">
+      <span class="ip">${esc(h.ip)}</span><span class="meta">${esc(meta)}</span>
+      <span class="state ${esc(h.state)}">${esc(h.state)}${h.reason ? " · " + esc(h.reason) : ""}</span></div>`;
+  if (h.os.length) html += `<div class="host-extra"><b>OS guess:</b> ${h.os.map(o => `${esc(o.name)} (${esc(o.accuracy)}%)`).join(" · ")}</div>`;
+  if (h.ports.length) {
+    html += `<table><tr><th>Port</th><th>State</th><th>Service</th><th>Version</th><th>Notes</th></tr>` +
+      h.ports.map(p => {
+        const note = p.state === "open" && PORT_NOTES[p.port] ? `<span class="risk">${esc(PORT_NOTES[p.port])}</span>` : "";
+        const scripts = p.scripts.map(s => `<div class="small muted">${esc(s.id)}</div><pre class="script-out">${esc(s.output)}</pre>`).join("");
+        return `<tr><td class="mono">${p.port}/${esc(p.proto)}</td><td class="st-${esc(p.state)}">${esc(p.state)}</td>
+          <td>${esc((p.tunnel ? p.tunnel + "/" : "") + p.service)}</td><td>${esc(p.version)}${scripts}</td><td>${note}</td></tr>`;
+      }).join("") + `</table>`;
+  }
+  if (extras) html += `<div class="host-extra">Not shown: ${esc(extras)} ports</div>`;
+  if (h.hostscripts.length) html += `<div class="host-extra">${h.hostscripts.map(s => `<div class="small">${esc(s.id)}</div><pre class="script-out">${esc(s.output)}</pre>`).join("")}</div>`;
+  if (h.trace.length) html += `<div class="host-extra"><b>Trace:</b> ${h.trace.map(t => `${esc(t.ttl)}. ${esc(t.ip)}${t.rtt ? " (" + esc(t.rtt) + " ms)" : ""}`).join(" → ")}</div>`;
+  return html + `</div>`;
+}
+
+function renderHistory() {
+  if (nmapHistory.length < 2) { $("#nmap-history").innerHTML = ""; return; }
+  $("#nmap-history").innerHTML = `<h4>This session's scans</h4>` + nmapHistory.map((h, i) =>
+    `<div class="hist-item" data-i="${i}"><span>${h.when.toLocaleTimeString()}</span><span>${esc(h.cmd)}</span><span class="spacer"></span><span>${h.result.up ?? "?"} up</span></div>`).join("");
+  $$(".hist-item").forEach(el => el.onclick = () => {
+    const h = nmapHistory[+el.dataset.i];
+    renderNmap(h.result); $("#nmap-raw").textContent = h.raw; currentScan = h;
+    $("#nmap-xml").dataset.job = h.job; $("#nmap-xml").classList.remove("hidden"); $("#nmap-html").classList.remove("hidden");
+    $(".sub-btn[data-sub=results]").click();
+  });
+}
+
+// ---------------------------------------------------------------- boot
+(async () => {
+  try { await loadInfo(); ALLCHECKS = await api("/api/checks"); NET.init(); DEV.init(); }
+  catch (e) { document.body.insertAdjacentHTML("afterbegin", `<div class="note err" style="margin:16px">Can't talk to the NetDoctor backend: ${esc(e.message)}. Is it still running? Reload the page after restarting it.</div>`); return; }
+  setPreset("quick");
+  nmFormChanged(false);
+})();
